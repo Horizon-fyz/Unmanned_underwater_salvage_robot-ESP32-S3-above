@@ -4,6 +4,7 @@
  *
  * 状态机: 字节流扫描, 残帧保留
  *   IDLE → GOT_HEAD0 → LOADING_CTRL (16B) / LOADING_MPU (16B)
+ *   ⚠️ 每个 socket 一份独立状态 (8080 上位机 / 8081 远端), 见下方 ctrl_parser_t。
  *
  * 主节点本地执行: 差速混合
  *   left_esc  = clamp(speed + yaw, -100, +100) → ESC1
@@ -30,10 +31,21 @@ typedef enum {
     CTRL_STATE_LOADING_MPU,    /* 16B MPU 帧 */
 } ctrl_state_t;
 
-static ctrl_state_t      s_state       = CTRL_STATE_IDLE;
-static uint8_t           s_buf[CTRL_CTRL_FRAME_SIZE];
-static size_t            s_buf_len     = 0;
-static uint32_t          s_frame_count = 0;
+/* 每条字节流一套独立解析状态 (v9.3)
+ *
+ * 8080 (上位机) 与 8081 (水下远端) 是两条互不相干的字节流: 若共用一个状态机,
+ * 一边的半截帧会被另一边的字节"插进来" ⇒ 两边都解析失败 (CRC 刷屏)。
+ * 因此把状态装进结构体, 各持一份; 帧处理函数 (handle_ctrl_command /
+ * handle_mpu_frame) 与回调仍是共用的 —— 解析出的帧不区分来源。 */
+typedef struct {
+    ctrl_state_t state;
+    uint8_t      buf[CTRL_CTRL_FRAME_SIZE];
+    size_t       len;
+    uint32_t     frames;
+} ctrl_parser_t;
+
+static ctrl_parser_t     s_par_host;      /* 8080 上位机 */
+static ctrl_parser_t     s_par_remote;    /* 8081 水下远端 */
 static ctrl_forward_cb_t s_forward_cb  = NULL;
 static ctrl_local_cb_t   s_local_cb    = NULL;
 
@@ -67,6 +79,9 @@ static void handle_ctrl_command(const uint8_t *frame)
         .servo_mask       = frame[7],
         .servo_deg10      = { (int16_t)(frame[3] | (frame[4] << 8)),
                               (int16_t)(frame[5] | (frame[6] << 8)) },
+        /* v9.4 VERT 字段 (cmd=0x13) */
+        .vert_thrust      = (int8_t)frame[3],
+        .vert_manual      = frame[4],
     };
 
     switch (cmd.cmd) {
@@ -98,6 +113,16 @@ static void handle_ctrl_command(const uint8_t *frame)
         }
         ESP_LOGI(TAG, "CTRL DEPTH target=%dcm pitch=%ddeg roll=%ddeg flags=0x%02X",
                  cmd.target_depth_cm, cmd.target_pitch_deg, cmd.target_roll_deg, cmd.flags);
+        break;
+
+    case CTRL_CMD_VERT:
+        /* v9.4 沉浮手动推力: 主控**没有沉浮电机**, 只按 flags bit1 转发远端。
+         * 不打印: 上位机拖动滑条时会连发同一条, 打印会刷屏。 */
+        if ((cmd.flags & CTRL_FLAG_FORWARD_REMOTE) && s_forward_cb) {
+            s_forward_cb(&cmd);
+        }
+        ESP_LOGD(TAG, "CTRL VERT thrust=%d manual=%d flags=0x%02X",
+                 cmd.vert_thrust, cmd.vert_manual, cmd.flags);
         break;
 
     case CTRL_CMD_STOP:
@@ -155,7 +180,8 @@ static uint8_t calc_crc8(const uint8_t *data, size_t len)
     return crc;
 }
 
-size_t control_process(const uint8_t *data, size_t len)
+/** 逐字节喂一条字节流, 返回本次解析成功的帧数 */
+static size_t parser_feed(ctrl_parser_t *p, const uint8_t *data, size_t len)
 {
     if (data == NULL || len == 0) return 0;
 
@@ -163,77 +189,91 @@ size_t control_process(const uint8_t *data, size_t len)
     for (size_t i = 0; i < len; i++) {
         uint8_t b = data[i];
 
-        switch (s_state) {
+        switch (p->state) {
         case CTRL_STATE_IDLE:
-            if (b == CTRL_CTRL_HEAD_0) {
-                s_buf[0] = b; s_buf_len = 1;
-                s_state = CTRL_STATE_GOT_HEAD0;
-            } else if (b == CTRL_MPU_HEAD_0) {
-                s_buf[0] = b; s_buf_len = 1;
-                s_state = CTRL_STATE_GOT_HEAD0;
+            if (b == CTRL_CTRL_HEAD_0 || b == CTRL_MPU_HEAD_0) {
+                p->buf[0] = b; p->len = 1;
+                p->state = CTRL_STATE_GOT_HEAD0;
             }
             break;
 
         case CTRL_STATE_GOT_HEAD0:
-            if (s_buf[0] == CTRL_CTRL_HEAD_0) {
+            if (p->buf[0] == CTRL_CTRL_HEAD_0) {
                 if (b == CTRL_CTRL_HEAD_1) {
-                    s_buf[1] = b; s_buf_len = 2;
-                    s_state = CTRL_STATE_LOADING_CTRL;
+                    p->buf[1] = b; p->len = 2;
+                    p->state = CTRL_STATE_LOADING_CTRL;
                 } else if (b == CTRL_CTRL_HEAD_0) {
-                    s_buf[0] = b; s_buf_len = 1;
+                    p->buf[0] = b; p->len = 1;
                 } else {
-                    s_state = CTRL_STATE_IDLE;
-                    s_buf_len = 0;
+                    p->state = CTRL_STATE_IDLE;
+                    p->len = 0;
                 }
             } else { /* MPU 帧 */
                 if (b == CTRL_MPU_HEAD_1) {
-                    s_buf[1] = b; s_buf_len = 2;
-                    s_state = CTRL_STATE_LOADING_MPU;
+                    p->buf[1] = b; p->len = 2;
+                    p->state = CTRL_STATE_LOADING_MPU;
                 } else if (b == CTRL_MPU_HEAD_0) {
-                    s_buf[0] = b; s_buf_len = 1;
+                    p->buf[0] = b; p->len = 1;
                 } else {
-                    s_state = CTRL_STATE_IDLE;
-                    s_buf_len = 0;
+                    p->state = CTRL_STATE_IDLE;
+                    p->len = 0;
                 }
             }
             break;
 
         case CTRL_STATE_LOADING_CTRL:
-            s_buf[s_buf_len++] = b;
-            if (s_buf_len >= CTRL_CTRL_FRAME_SIZE) {
-                uint8_t expect_crc = calc_crc8(s_buf, CTRL_CTRL_FRAME_SIZE - 1);
-                if (s_buf[CTRL_CTRL_FRAME_SIZE - 1] == expect_crc) {
-                    handle_ctrl_command(s_buf);
+            p->buf[p->len++] = b;
+            if (p->len >= CTRL_CTRL_FRAME_SIZE) {
+                uint8_t expect_crc = calc_crc8(p->buf, CTRL_CTRL_FRAME_SIZE - 1);
+                if (p->buf[CTRL_CTRL_FRAME_SIZE - 1] == expect_crc) {
+                    handle_ctrl_command(p->buf);
                     frames_done++;
-                    s_frame_count++;
+                    p->frames++;
                 } else {
                     ESP_LOGW(TAG, "CTRL CRC fail: got 0x%02X expect 0x%02X",
-                             s_buf[CTRL_CTRL_FRAME_SIZE - 1], expect_crc);
+                             p->buf[CTRL_CTRL_FRAME_SIZE - 1], expect_crc);
                 }
-                s_state = CTRL_STATE_IDLE;
-                s_buf_len = 0;
+                p->state = CTRL_STATE_IDLE;
+                p->len = 0;
             }
             break;
 
         case CTRL_STATE_LOADING_MPU:
-            s_buf[s_buf_len++] = b;
-            if (s_buf_len >= CTRL_MPU_FRAME_SIZE) {
-                uint8_t expect_crc = calc_crc8(s_buf, CTRL_MPU_FRAME_SIZE - 1);
-                if (s_buf[CTRL_MPU_FRAME_SIZE - 1] == expect_crc) {
-                    handle_mpu_frame(s_buf);
+            p->buf[p->len++] = b;
+            if (p->len >= CTRL_MPU_FRAME_SIZE) {
+                uint8_t expect_crc = calc_crc8(p->buf, CTRL_MPU_FRAME_SIZE - 1);
+                if (p->buf[CTRL_MPU_FRAME_SIZE - 1] == expect_crc) {
+                    handle_mpu_frame(p->buf);
                     frames_done++;
-                    s_frame_count++;
+                    p->frames++;
                 } else {
                     ESP_LOGW(TAG, "MPU CRC fail: got 0x%02X expect 0x%02X",
-                             s_buf[CTRL_MPU_FRAME_SIZE - 1], expect_crc);
+                             p->buf[CTRL_MPU_FRAME_SIZE - 1], expect_crc);
                 }
-                s_state = CTRL_STATE_IDLE;
-                s_buf_len = 0;
+                p->state = CTRL_STATE_IDLE;
+                p->len = 0;
             }
             break;
         }
     }
     return frames_done;
+}
+
+static void parser_reset(ctrl_parser_t *p)
+{
+    p->state = CTRL_STATE_IDLE;
+    p->len   = 0;
+    memset(p->buf, 0, sizeof(p->buf));
+}
+
+size_t control_process(const uint8_t *data, size_t len)
+{
+    return parser_feed(&s_par_host, data, len);
+}
+
+size_t control_process_remote(const uint8_t *data, size_t len)
+{
+    return parser_feed(&s_par_remote, data, len);
 }
 
 void control_set_forward_callback(ctrl_forward_cb_t cb)
@@ -248,14 +288,17 @@ void control_set_local_callback(ctrl_local_cb_t cb)
 
 void control_reset(void)
 {
-    s_state = CTRL_STATE_IDLE;
-    s_buf_len = 0;
-    memset(s_buf, 0, sizeof(s_buf));
+    parser_reset(&s_par_host);
+}
+
+void control_reset_remote(void)
+{
+    parser_reset(&s_par_remote);
 }
 
 uint32_t control_get_frame_count(void)
 {
-    return s_frame_count;
+    return s_par_host.frames;
 }
 
 void control_build_ctrl_frame(uint8_t *frame,
@@ -389,5 +432,34 @@ void control_build_depth_fwd_frame(uint8_t *frame,
     frame[4] = (uint8_t)((target_depth_cm >> 8) & 0xFF);
     frame[5] = (uint8_t)target_pitch;
     frame[6] = (uint8_t)target_roll;
+    frame[7] = calc_crc8(frame, 7);
+}
+
+/* 电机/急停转发子帧 (8B, cmd=0x10 / 0x20, 主控→远端)
+ *   [3] speed int8  [4] yaw int8  [5] remote_light  [6] bucket_speed int8 */
+void control_build_motor_fwd_frame(uint8_t *frame, uint8_t cmd,
+    int8_t speed, int8_t yaw, uint8_t remote_light, int8_t bucket_speed)
+{
+    frame[0] = CTRL_CTRL_HEAD_0;
+    frame[1] = CTRL_CTRL_HEAD_1;
+    frame[2] = cmd;
+    frame[3] = (uint8_t)speed;
+    frame[4] = (uint8_t)yaw;
+    frame[5] = remote_light;
+    frame[6] = (uint8_t)bucket_speed;
+    frame[7] = calc_crc8(frame, 7);
+}
+
+/* 沉浮手动转发子帧 (8B, cmd=0x13, 主控→远端)
+ *   [3] vert_thrust int8  [4] manual uint8 */
+void control_build_vert_fwd_frame(uint8_t *frame, int8_t vert_thrust, uint8_t manual)
+{
+    frame[0] = CTRL_CTRL_HEAD_0;
+    frame[1] = CTRL_CTRL_HEAD_1;
+    frame[2] = CTRL_CMD_VERT;
+    frame[3] = (uint8_t)vert_thrust;
+    frame[4] = manual;
+    frame[5] = 0;
+    frame[6] = 0;
     frame[7] = calc_crc8(frame, 7);
 }

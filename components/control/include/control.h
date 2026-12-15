@@ -23,15 +23,33 @@
  *   │   [10]   flags       uint8     bit0=本地执行 (同控制帧)      │
  *   │   [11-14] reserved   uint8     保留                         │
  *   │   [15]   CRC8        uint8     前 15 字节异或               │
- *   │   ⚠️ **只有 ch_mask 置位的通道会动作** ⇒ 老上位机 / 未使用该  │
+ *   │   ⚠️ 只有 ch_mask 置位的通道会动作 ⇒ 老上位机 / 未使用该  │
  *   │      命令时 (全 0) 不会有任何舵机动作, 天然向后兼容.         │
  *   ├─────────────────────────────────────────────────────────────┤
+ *   │ 帧头 0xAA 0x55: 上位机 → 主节点 **沉浮手动帧** (16B, 0x13)   │
+ *   │   [3]    vert_thrust int8   三路沉浮推力 -100~+100           │
+ *   │                              (正=正转=向下推; 0=停)          │
+ *   │   [4]    manual      uint8  1=手动模式 / 0=恢复自动(PID)     │
+ *   │   [5-9]  reserved    uint8  保留                             │
+ *   │   [10]   flags       uint8  bit1=转发远端 (0x13 靠它触发)    │
+ *   │   [11-14] reserved   uint8  保留                             │
+ *   │   [15]   CRC8        uint8  前 15 字节异或                   │
+ *   │   ⚠️ 主控**没有沉浮电机**, 只按 flags bit1 转发; 只有 bit1   │
+ *   │      置位时才会转成下面那条 8B 子帧。                        │
+ *   │   ⚠️ manual=1 时远端会**暂停沉浮 PID** 并只认这个推力 (等价   │
+ *   │      控制台 `vctrl 0` + `vert <v>`); manual=0 恢复 PID。     │
+ *   ├─────────────────────────────────────────────────────────────┤
  *   │ 帧头 0xAA 0x55: 主 → 远端 转发子帧 (8 字节)                │
+ *   │   [2]  cmd           uint8  0x10=电机 / 0x11=沉浮 / 0x13=沉浮手动 / 0x20=急停 │
  *   │   [3]  speed         int8   速度                            │
  *   │   [4]  yaw           int8   偏航                            │
  *   │   [5]  remote_light  uint8  远端灯开关                      │
  *   │   [6]  bucket_speed  int8   远端 L298N 铲斗电机速度 (-100~+100, 0=停) │
  *   │   [7]  CRC8          uint8  前 7 字节异或                   │
+ *   │   ⚠️ cmd=0x11 时 [3-6] 改按沉浮布局 (见下方 v3.0 说明)。    │
+ *   │   ⚠️ cmd=0x13 时 [3]=vert_thrust / [4]=manual (见上方 0x13)。│
+ *   │   ⚠️ cmd=0x20 (急停) 沿用电机布局, 各字段无意义 (远端收到  │
+ *   │      即 5 路电调归零 + 关灯)。                              │
  *   ├─────────────────────────────────────────────────────────────┤
  *   │ 帧头 0xBB 0x66: 状态数据帧 (16 字节) - 双向                 │
  *   │   [2]  type          uint8  0x01=本地 MPU, 0x02=远端 MPU,   │
@@ -119,6 +137,7 @@ typedef enum {
     CTRL_CMD_MOTOR  = 0x10,   ///< 电机控制 (差速混合)
     CTRL_CMD_DEPTH  = 0x11,   ///< 沉浮控制 (v3.0: 目标深度 cm + 目标俯仰° + 目标横滚°)
     CTRL_CMD_SERVO  = 0x12,   ///< 云台舵机手动 (v9.2: ch0/ch1 目标标称角 + 通道掩码)
+    CTRL_CMD_VERT   = 0x13,   ///< 沉浮手动推力 (v9.4: 三路沉浮推力 + 手动/自动切换, 仅转发远端)
     CTRL_CMD_STOP   = 0x20,   ///< 紧急停止 (本地 + 远端)
     CTRL_CMD_REBOOT = 0x30,   ///< 系统重启
     CTRL_CMD_SHUTDOWN = 0x40, ///< 深度睡眠关机
@@ -161,6 +180,9 @@ typedef struct {
     /* v9.2 SERVO (cmd=0x12) 指令: 云台手动 */
     uint8_t servo_mask;       /* bit0=下发 ch0, bit1=下发 ch1 (0=不下发任何通道) */
     int16_t servo_deg10[2];   /* 目标标称角 ×0.1° (ch0 / ch1) */
+    /* v9.4 VERT (cmd=0x13) 指令: 沉浮手动推力 */
+    int8_t  vert_thrust;      /* 三路沉浮推力 -100~+100 (正=正转=向下推) */
+    uint8_t vert_manual;      /* 1=手动模式 (远端暂停沉浮 PID) / 0=恢复自动 */
 } ctrl_command_t;
 
 /* MPU 数据 */
@@ -180,10 +202,17 @@ typedef void (*ctrl_local_cb_t)(const ctrl_command_t *cmd);
 
 /* ========== API ========== */
 
+/* 两个方向各用一个**独立**解析器 (v9.3): 8080 上位机与 8081 远端是两条独立
+ * 字节流, 共用一个状态机时半截帧会互相插入 ⇒ CRC 大量失败。
+ *   control_process()        — 喂 8080 (上位机) 收到的字节
+ *   control_process_remote() — 喂 8081 (水下远端) 收到的字节
+ * 两者解析出的帧走同一套处理 (本地回调 / 转发回调 / 透传上位机)。 */
 size_t control_process(const uint8_t *data, size_t len);
+size_t control_process_remote(const uint8_t *data, size_t len);
 void   control_set_forward_callback(ctrl_forward_cb_t cb);
 void   control_set_local_callback(ctrl_local_cb_t cb);
 void   control_reset(void);
+void   control_reset_remote(void);
 
 /* 帧构造器 */
 void control_build_ctrl_frame(uint8_t *frame,
@@ -219,6 +248,20 @@ void control_build_depth_ctrl_frame(uint8_t *frame,
  *   [3-4] target_depth int16 LE (cm)  [5] target_pitch int8(°)  [6] target_roll int8(°) */
 void control_build_depth_fwd_frame(uint8_t *frame,
     int16_t target_depth_cm, int8_t target_pitch, int8_t target_roll);
+
+/* v3.0 电机/急停转发子帧 (8B, cmd=0x10 / 0x20, 主控→远端)
+ *   [3] speed int8  [4] yaw int8  [5] remote_light uint8  [6] bucket_speed int8
+ * 远端收到后自己再做差速混合 (speed+yaw / speed-yaw) 驱动它的 2 路推进电调,
+ * bucket_speed 驱它的铲斗, remote_light 控它的灯; cmd=0x20 时各字段无意义。 */
+void control_build_motor_fwd_frame(uint8_t *frame, uint8_t cmd,
+    int8_t speed, int8_t yaw, uint8_t remote_light, int8_t bucket_speed);
+
+/* v9.4 沉浮手动转发子帧 (8B, cmd=0x13, 主控→远端)
+ *   [3] vert_thrust int8  三路沉浮推力 -100~+100 (正=正转=向下推)
+ *   [4] manual      uint8 1=手动模式 / 0=恢复自动(PID)
+ * 远端收到后: manual=1 ⇒ 暂停沉浮 PID 并把三路电调设为该推力 (等价控制台 `vctrl 0` + `vert <v>`);
+ *             manual=0 ⇒ 重新启用 PID。⚠️ 远端**不设超时归零** —— 保持最后一条推力。 */
+void control_build_vert_fwd_frame(uint8_t *frame, int8_t vert_thrust, uint8_t manual);
 
 uint32_t control_get_frame_count(void);
 

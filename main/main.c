@@ -2,7 +2,7 @@
  * @file main.c
  * @brief ESP32-S3 W5500 AUV 网络控制器 (主控制节点, TCP Server)
  *
- * [当前模式 - 启用: W5500 以太网 + **TCP Server 8080 (上位机内网操控)**
+ * [当前模式 - 启用: W5500 以太网 + **TCP Server 8080 (上位机内网操控) / 8081 (水下远端转发)**
  *   + 水面 4 路电调 (推进 ESC1=IO41 左 / ESC2=IO42 右, 反推 REV1=IO39 左 / REV2=IO40 右;
  *     ⚠️ 反推**暂时关闭** `REV_ESC_ENABLE=0`: 负油门按停处理, 方向线只保持在正向半区,
  *     控制台 `l <v>` / `r <v>` / 裸数字) + L298N 滚筒收放电机 (ENA=38 / IN1=48 / IN2=47)
@@ -11,23 +11,23 @@
  *  总开关现状: `W5500/MOTOR/NAV/SERVO = 1`, `REV_ESC_ENABLE = 0` (反推暂时关闭),
  *             `MPU6050_ENABLE = 0` (**云台 MPU 暂时废弃**: 不初始化/不自检, 姿态解算不启动,
  *             上位机「主控 MPU」回传自动停发); `TEST_MODE = 0` = 云台纯开环 (不自动动作)。
- *  未启用: 8081 远端转发 (水下节点未就绪)。]
+ *  v9.3 起 8081 已启用: 水下远端 (ESP32-S3-below) 主动连上来, 上位机指令经本机转发。]
  *
  * 角色: 主控制节点 (核心控制 + 数据处理 + 指令分发)
  * 硬件: W5500 + 4 ESC (2 推进 + 2 反推) + 1 L298N (滚筒收放) + 惯导模块 (GPS+10 轴 IMU)
  *       (未接: MPU6050 / PCA9685)
- * 网络: TCP Server, **仅 8080 (上位机)**; 8081 (远端) 暂未启用
+ * 网络: TCP Server 双端口 (v9.3)
  *   - 8080: 上位机 (笔记本) - 下发 16B 控制帧, 收 16B 状态帧
- *   - 8081: 远端 ESP32-S3 节点 - 转发控制 + 双向 MPU 推送 (暂未启用, 设计见参数总览 §2)
+ *   - 8081: 水下远端 ESP32-S3-below - 发 8B 转发子帧, 收它的 16B 状态帧透传给上位机
  *
  * 集成组件:
  *   - wiznet    : 板载 W5500 以太网 (ioLibrary, 20MHz SPI polling, 100M FULL)
  *   - nav       : **惯导模块** (亚博 GPS+10 轴 IMU 一体, WIT 0x55 协议主动上报,
- *                 UART2: ESP32 RX=16 <- 模块 TX, ESP32 TX=18 -> 模块 RX)
+ *                 UART2: ESP32 RX=GPIO1 <- 模块 TX, ESP32 TX=GPIO2 -> 模块 RX)
  *                 —— 取代了旧的"亚博 10 轴 IMU (7E 23 请求式)"与"旧 GPS (NMEA/UART1 2/1/3)"
  *   - imu       : MPU6050 (I2C1 共用总线 16/17, 0x68) —— 只剩云台这一颗
  *   - servo     : PCA9685 (I2C1: SDA=16, SCL=17)
- *   - motor     : 4 ESC (LEDC, 42/41/40/39) + L298N (ENA=38, IN1=48, IN2=47)
+ *   - motor     : 4 ESC (LEDC, ESC1=41 / ESC2=42 / REV1=39 / REV2=40) + L298N (ENA=38, IN1=48, IN2=47)
  *   - control   : 16B 控制帧 + 16B 状态帧**协议解析**; 差速混合与电机驱动在本文件
  *                 (control 只解析, 通过 control_set_local_callback 回调上来, 见 §2)
  *
@@ -45,7 +45,8 @@
  *    另加 `nav` 看模块状态 (在线/配置/波特率/帧计数)。详见参数总览 §7.10 与 nav.h。
  *
  * 任务清单 (当前实际创建):
- *   - tcp_server         优先级 5, 栈 8192, W5500 socket 0 (8080) 收发 + 失联保护 (W5500_ENABLE=1 时)
+ *   - tcp_server         优先级 5, 栈 8192, W5500 socket 0 (8080 上位机) + socket 1 (8081 水下远端)
+ *                        收发 + 8B 子帧转发 + 状态帧透传 + 失联保护 (W5500_ENABLE=1 时)
  *   - nav_task           优先级 4, 栈 3072, 惯导模块 UART 接收/解析 (nav 组件内部创建)
  *   - nav_gps_log        优先级 4, 栈 4096, 1Hz 惯导 GPS 日志 (NAV_ENABLE=1 时创建, 默认静默)
  *   - nav_att_log        优先级 4, 栈 4096, 10Hz 惯导姿态日志 (NAV_ENABLE=1 时创建, 默认静默)
@@ -53,7 +54,7 @@
  *   - ch0_test/ch1_test  优先级 4, 栈 3072, 舵机扫描测试 (SERVO_ENABLE=0 时启动即自退出)
  *   - stab_test          优先级 4, 栈 4096, 云台闭环自稳 (TEST_MODE==4; SERVO_ENABLE=0 时启动即自退出)
  *   - console_repl       优先级 5, 栈 4096, 串口标定控制台
- * 未创建 (设计保留在参数总览 §2, 代码待恢复): mpu_push_task / status_report_task / 8081 转发子帧
+ * 未创建 (v5.12 已删实现, 无数据源): mpu_push_task / status_report_task
  */
 
 #include <stdio.h>
@@ -88,11 +89,18 @@
 #include "control.h"
 
 /* ========== TCP 服务器配置 ==========
- * 只启用 socket 0 = 8080 (上位机)。8081 (远端 ESP32-S3 水下节点) 暂未启用:
- * 水下节点未就绪, 转发子帧/MPU 推送的设计保留在参数总览 §2, 需要时再加 socket 1。 */
+ * v9.3 起**两个 socket 同时启用**:
+ *   socket 0 = 8080 ← 上位机 (笔记本, tools/tcp_console.py): 收 16B 控制帧, 发状态回传
+ *   socket 1 = 8081 ← 水下远端 (ESP32-S3-below, **它主动连过来**): 发 8B 转发子帧,
+ *                     收它的 16B 状态帧 (type=0x02 MPU / 0x03 沉浮状态) 原样透传给上位机
+ * ⚠️ 上位机**不直连**水下 (水下是纯 TCP Client, 不监听任何端口):
+ *    上位机帧里 flags.bit1 置位 ⇒ 本机按 cmd 转成 8B 子帧经 socket 1 发下去。 */
 #define TCP_HOST_PORT     8080    /* 上位机 (笔记本) */
+#define TCP_REMOTE_PORT   8081    /* 水下远端 (ESP32-S3-below) */
 #define HOST_SOCK         0
+#define REMOTE_SOCK       1
 #define RX_BUFFER_SIZE    1024
+#define REMOTE_RX_BUFFER_SIZE 128   /* 远端只发 16B 状态帧 (2Hz), 128 足够 */
 
 /* 失联保护: 已连接且收到过控制帧, 但超过这么久没有新帧 ⇒ 全部电机归零。
  * 上位机正常按 20Hz 下发, 500ms = 连续丢 10 帧, 足以区分"网络抖动"与"真失联"。 */
@@ -104,13 +112,17 @@
  *   2/1/3 三个脚现已空闲; 惯导模块的引脚在 components/nav 里 (UART2: RX=16 / TX=18)。 */
 
 static uint8_t s_rx_buffer[RX_BUFFER_SIZE];
+static uint8_t s_remote_rx_buffer[REMOTE_RX_BUFFER_SIZE];
 
 static const char *TAG = "APP";
 
 /* ========== 网络连接状态 (TCP 任务读写; 控制台 `net` 只读) ========== */
-static volatile bool     s_host_connected = false;  /* socket 0 (8080) 是否已建立 */
-static volatile int64_t  s_last_ctrl_us   = 0;      /* 最近一次有效控制帧的时刻 (0=尚未收到) */
-static volatile uint32_t s_ctrl_frames    = 0;
+static volatile bool     s_host_connected   = false;  /* socket 0 (8080) 上位机是否已连接 */
+static volatile int64_t  s_last_ctrl_us     = 0;      /* 最近一次有效控制帧的时刻 (0=尚未收到) */
+static volatile uint32_t s_ctrl_frames      = 0;
+static volatile bool     s_remote_connected = false;  /* socket 1 (8081) 水下远端是否已接入 */
+static volatile uint32_t s_remote_rx_bytes  = 0;      /* 远端累计上报字节数 (联调判据) */
+static volatile uint32_t s_fwd_frames       = 0;      /* 累计转发给远端的 8B 子帧数 */
 
 /* ========== 主控 MPU 状态回传 (v8.1) ==========
  * 上位机 `tools/tcp_console.py` 的「主控 MPU」面板收 **type=0x01** 的 16B 状态帧
@@ -131,15 +143,18 @@ static int64_t          s_mpu_next_us   = 0;       /* 下次发送时刻 (0 = �
  * 原因: 原先 control.c 内部写死了旧硬件 (2 路电调 + L298N 由 |speed| 驱动),
  *       把负油门发给单向电调会被 motor_set_esc_throttle() 钳成 0, 反推两路永不动。
  *
- * 三个实现函数在文件后面 (它们要用 esc_apply_side / motor_apply_speed, 定义在控制台命令区之后):
+ * 实现函数在文件后面 (它们要用 esc_apply_side / motor_apply_speed, 定义在控制台命令区之后):
  *   tcp_apply_local_command()        — 差速混合 + 4 路电调 + L298N 滚筒 (静默, 20Hz 不打印)
- *   tcp_server_task()                — TCP Server 8080 主循环 + 500ms 失联保护
- *   tcp_server_forward_mpu_to_host() — 状态回传占位 (当前无 MPU 数据源, 见文件头 v5.12 说明)
+ *   tcp_forward_to_remote()          — 上位机帧 → 8B 子帧 → socket 1 (水下远端)
+ *   tcp_handle_host_socket()         — socket 0 (8080) listen / 收 / 解析 / 断线重建
+ *   tcp_handle_remote_socket()       — socket 1 (8081) listen / 收 / 透传 / 断线重建
+ *   tcp_server_task()                — 上面两个 socket 的主循环 + 500ms 失联保护
+ *   tcp_server_forward_mpu_to_host() — 远端类型状态帧原样透传给上位机
  *
  * 🗑️ v5.12 删除: 原 forward_to_remote / handle_socket / tcp_server_task / mpu_push_task /
  *    status_report_task 那一大段**注释代码**。它们按旧硬件写死 (2 路电调 / 8081 转发 /
- *    L298N 由 |speed| 驱动), 与现状不符, 留着只会误导。8081 转发与 MPU 推送的**设计**
- *    保留在参数总览 §2, 将来要用时照那章重新实现即可。 */
+ *    L298N 由 |speed| 驱动), 与现状不符, 留着只会误导。
+ * ✅ v9.3 按参数总览 §2 的设计重新实现了 8081 转发 (见下)。 */
 
 /* ========== 任务实现 ========== */
 
@@ -449,12 +464,13 @@ static volatile bool s_ch1_test_enabled = false;
  *    这一步就是"反转需要额外开启"的东西, 暂时不做。 */
 #define REV_ESC_ENABLE      0
 
-/* [总开关] W5500 以太网 + TCP Server (8080 上位机)
+/* [总开关] W5500 以太网 + TCP Server (8080 上位机 / 8081 水下远端)
  *   0 = 关停: 不初始化 W5500, 不等 link up, 也不创建 tcp_server_task。
  *   1 = 启用 (当前): 初始化 + 配静态 IP 192.168.29.10/24 (网关 .1), link up 后串口打印
  *             IP/掩码/网关; 网线未插则等 30s 超时后继续启动。
- *             随后创建 tcp_server_task: 监听 8080 收上位机 16B 控制帧驱动电调/滚筒,
- *             并带 500ms 失联保护 (TCP_LINK_TIMEOUT_MS)。8081 (远端) 未启用。
+ *             随后创建 tcp_server_task: 监听 8080 收上位机 16B 控制帧驱动电调/滚筒
+ *             (带 500ms 失联保护 TCP_LINK_TIMEOUT_MS), 同时监听 8081 供水下远端接入,
+ *             把上位机帧按 flags.bit1 转成 8B 子帧发下去、把远端的 16B 状态帧透传上来。
  */
 #define W5500_ENABLE        1
 
@@ -1781,8 +1797,11 @@ static void tcp_check_link_timeout(void)
  * 状态回传 ①: **透传**收到的 0xBB 0x66 帧给上位机 (type 原样保留)。
  *
  * `control` 组的 handle_mpu_frame() 每收到一条状态帧就调这里 —— 走的正是
- * "远端 (8081) → 主控 → 上位机" 这条路 (type=0x02 远端 MPU / type=0x03 v3.0 沉浮状态)。
- * ⚠️ 8081 远端转发当前未启用, 所以实际不会有帧进来; 实现留着即"到货就能用"。
+ * "远端 (8081) → 主控 → 上位机 (8080)" 这条路 (type=0x02 远端 MPU /
+ * type=0x03 v3.0 沉浮状态)。
+ * ⚠️ 重建后与原始帧**逐字节一致**: 远端把字节 3-14 按 int16 LE 数据存放,
+ *    0x03 沉浮帧的 depth/pitch/roll/mode/out/flags 同样是 int16/int8 小端,
+ *    且 CRC 都是"前 15 字节异或" ⇒ 无需为 type=0x03 单独写解析 (见 control.h)。
  */
 void tcp_server_forward_mpu_to_host(const ctrl_mpu_data_t *m)
 {
@@ -1873,6 +1892,47 @@ static void tcp_poll_send_gps(void)
 }
 #endif  /* NAV_ENABLE */
 
+/**
+ * 转发回调: 上位机控制帧 → 8B 子帧 → socket 1 (水下远端)。
+ *
+ * 由 `control` 组件在**解析出上位机帧**时调用 (只看 cmd, 是否转发由 control.c
+ * 按 flags.bit1 决定; 急停 0x20 无条件转发)。远端收到后自己做差速混合与动作。
+ * 覆盖: `0x10` 电机 / `0x11` 沉浮目标 / **`0x13` 沉浮手动推力 (v9.4)** / `0x20` 急停。
+ *
+ * ⚠️ 远端未接入时**直接丢弃** —— 不做缓存重发:
+ *    缓存的旧指令在远端刚上线时补发, 会让船突然动起来, 比丢掉更危险。
+ */
+static void tcp_forward_to_remote(const ctrl_command_t *cmd)
+{
+    if (!s_remote_connected) return;
+
+    uint8_t f[CTRL_FWD_FRAME_SIZE];
+    switch (cmd->cmd) {
+    case CTRL_CMD_MOTOR:
+        control_build_motor_fwd_frame(f, CTRL_CMD_MOTOR, cmd->speed, cmd->yaw,
+                                      cmd->remote_light, cmd->bucket_speed);
+        break;
+    case CTRL_CMD_DEPTH:
+        control_build_depth_fwd_frame(f, cmd->target_depth_cm,
+                                      cmd->target_pitch_deg, cmd->target_roll_deg);
+        break;
+    case CTRL_CMD_VERT:
+        /* 沉浮手动推力 (v9.4): 主控没有沉浮电机, 透传推力 + 手动/自动开关 */
+        control_build_vert_fwd_frame(f, cmd->vert_thrust, cmd->vert_manual);
+        break;
+    case CTRL_CMD_STOP:
+        /* 急停各字段无意义, 远端收到即 5 路电调归零 + 关灯 */
+        control_build_motor_fwd_frame(f, CTRL_CMD_STOP, 0, 0, 0, 0);
+        break;
+    default:
+        return;     /* 其他命令不涉及远端 */
+    }
+
+    if (wiz_send(REMOTE_SOCK, f, sizeof(f)) > 0) {
+        s_fwd_frames++;
+    }
+}
+
 /** 处理 socket 0 (8080 上位机): listen → 接收 → 解析 → 断线重建 */
 static void tcp_handle_host_socket(void)
 {
@@ -1924,16 +1984,76 @@ static void tcp_handle_host_socket(void)
     }
 }
 
+/** 处理 socket 1 (8081 水下远端): listen → 接收 → 透传给上位机 → 断线重建
+ *
+ * 远端是 **TCP Client**, 主动连本机 8081, 所以本机侧同样是"监听 + accept"。
+ * 它发上来的都是 16B 状态帧 (type=0x02/0x03): 喂进 control 的**远端解析器**,
+ * 解析成功后 handle_mpu_frame() 会调 tcp_server_forward_mpu_to_host() 原样转给上位机。
+ * ⚠️ 远端用独立解析器 (control_process_remote), 不能与 8080 共用 —— 否则两边
+ *    的半截帧互相插入, 双方都解析失败。 */
+static void tcp_handle_remote_socket(void)
+{
+    uint8_t sr = getSn_SR(REMOTE_SOCK);
+    int32_t n;
+
+    switch (sr) {
+    case SOCK_ESTABLISHED:
+        if (!s_remote_connected) {
+            s_remote_connected = true;
+            s_remote_rx_bytes  = 0;
+            control_reset_remote();    /* 清空上次连接的残帧 */
+            ESP_LOGI("TCP", "[REMOTE] 水下远端已接入 (8081)");
+        }
+        n = wiz_recv(REMOTE_SOCK, s_remote_rx_buffer, sizeof(s_remote_rx_buffer));
+        if (n > 0) {
+            control_process_remote(s_remote_rx_buffer, (size_t)n);
+            s_remote_rx_bytes += (uint32_t)n;
+        } else if (n == SOCK_BUSY) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+        } else {
+            ESP_LOGI("TCP", "[REMOTE] 水下远端已断开 (n=%d)", (int)n);
+            wiz_close(REMOTE_SOCK);
+            s_remote_connected = false;
+        }
+        break;
+
+    case SOCK_CLOSE_WAIT:
+    case SOCK_CLOSED:
+        if (s_remote_connected) {
+            ESP_LOGW("TCP", "[REMOTE] 连接关闭 (SR=0x%02X), 重新监听 8081", sr);
+        }
+        s_remote_connected = false;
+        wiz_close(REMOTE_SOCK);
+        if (wiz_socket(REMOTE_SOCK, Sn_MR_TCP, TCP_REMOTE_PORT, SF_TCP_NODELAY) == (int8_t)REMOTE_SOCK) {
+            wiz_listen(REMOTE_SOCK);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        break;
+
+    default:
+        /* SOCK_INIT / SOCK_LISTEN: 已在监听, 等远端连进来 */
+        vTaskDelay(pdMS_TO_TICKS(10));
+        break;
+    }
+}
+
 /**
- * TCP 服务器任务 (仅 socket 0 = 8080 上位机)。
- * 8081 (远端 ESP32-S3 水下节点) 暂未启用 —— 见文件头说明, 设计在参数总览 §2。
+ * TCP 服务器任务: socket 0 = 8080 (上位机) + socket 1 = 8081 (水下远端)。
+ *
+ * 两个 socket 都在本任务里轮询; 上位机 16B 控制帧经 tcp_forward_to_remote()
+ * 转成 8B 子帧发给远端, 远端的 16B 状态帧原样透传给上位机。
+ * 失联保护只针对 8080 (上位机) —— 见 tcp_check_link_timeout()。
  */
 static void tcp_server_task(void *pvParameters)
 {
     (void)pvParameters;
 
-    /* 注册本地指令回调: control 只解析协议, 电机动作由上面的回调执行 */
+    /* 注册回调: control 只解析协议。
+     *   local   — 本机电机动作 (差速混合 + 4 路电调 + L298N 滚筒)
+     *   forward — 转成 8B 子帧发给水下远端 (8081) */
     control_set_local_callback(tcp_apply_local_command);
+    control_set_forward_callback(tcp_forward_to_remote);
 
     if (wiz_socket(HOST_SOCK, Sn_MR_TCP, TCP_HOST_PORT, SF_TCP_NODELAY) != HOST_SOCK) {
         ESP_LOGE("TCP", "socket 0 (8080) 创建失败");
@@ -1941,7 +2061,15 @@ static void tcp_server_task(void *pvParameters)
         ESP_LOGE("TCP", "listen 8080 失败");
         wiz_close(HOST_SOCK);
     }
-    ESP_LOGI("TCP", "=== TCP 服务器已启动: 8080 (上位机); 失联保护 %d ms ===",
+
+    if (wiz_socket(REMOTE_SOCK, Sn_MR_TCP, TCP_REMOTE_PORT, SF_TCP_NODELAY) != REMOTE_SOCK) {
+        ESP_LOGE("TCP", "socket 1 (8081) 创建失败");
+    } else if (wiz_listen(REMOTE_SOCK) != SOCK_OK) {
+        ESP_LOGE("TCP", "listen 8081 失败");
+        wiz_close(REMOTE_SOCK);
+    }
+
+    ESP_LOGI("TCP", "=== TCP 服务器已启动: 8080 (上位机) + 8081 (水下远端); 失联保护 %d ms ===",
              TCP_LINK_TIMEOUT_MS);
 #if NAV_ENABLE
     ESP_LOGI("TCP", "状态回传: 主控 MPU 20Hz (type=0x01) + GPS 2Hz (type=0x04 定位 / 0x05 运动)");
@@ -1950,6 +2078,7 @@ static void tcp_server_task(void *pvParameters)
     while (1) {
         wiznet_spi_check_int();     /* INT 唤醒 (如果有) */
         tcp_handle_host_socket();
+        tcp_handle_remote_socket(); /* 8081: 远端接入 + 状态帧透传上位机 */
         tcp_check_link_timeout();
         tcp_poll_send_local_mpu();  /* 20Hz 回传主控 MPU (type=0x01) */
 #if NAV_ENABLE
@@ -1964,7 +2093,7 @@ static int cmd_net(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    printf("TCP Server : 端口 %d (上位机); 8081 (远端) 未启用\n", TCP_HOST_PORT);
+    printf("TCP Server : 端口 %d (上位机) + %d (水下远端)\n", TCP_HOST_PORT, TCP_REMOTE_PORT);
     printf("网线链路   : %s", wiznet_manager_is_link_up() ? "已连接" : "未连接");
     if (wiznet_manager_is_link_up()) {
         printf("  (%d Mbps)", wiznet_manager_get_link_speed());
@@ -1981,6 +2110,13 @@ static int cmd_net(int argc, char **argv)
     }
 
     printf("上位机连接 : %s\n", s_host_connected ? "已连接" : "未连接");
+    printf("水下远端   : %s", s_remote_connected ? "已接入" : "未接入");
+    if (s_remote_connected) {
+        printf("  (收到 %lu 字节)", (unsigned long)s_remote_rx_bytes);
+    }
+    printf("\n");
+    printf("转发子帧   : 累计 %lu 条%s\n", (unsigned long)s_fwd_frames,
+           s_remote_connected ? "" : "  (远端未接入 ⇒ 丢弃, 不缓存)");
     printf("累计控制帧 : %lu\n", (unsigned long)s_ctrl_frames);
     if (s_host_connected) {
         if (s_last_ctrl_us == 0) {
@@ -1994,6 +2130,8 @@ static int cmd_net(int argc, char **argv)
     }
     printf("提示       : 上位机 = tools\\tcp_console.py, 连本机 %d 端口, 20Hz 发 16B 控制帧\n",
            TCP_HOST_PORT);
+    printf("             水下指令: 上位机帧 flags bit1 置位 ⇒ 本机转 8B 子帧经 %d 发下去\n",
+           TCP_REMOTE_PORT);
     return 0;
 }
 
@@ -2830,7 +2968,8 @@ static void start_components(void)
     //esp_log_level_set("gpio",       ESP_LOG_WARN);
 
     /* 8. 创建任务
-     *    TCP Server (8080 上位机) —— 收 16B 控制帧驱动电调/滚筒, 带 500ms 失联保护。
+     *    TCP Server: socket 0 = 8080 (上位机, 收 16B 控制帧驱动电调/滚筒, 带 500ms 失联保护)
+     *                socket 1 = 8081 (水下远端, 发 8B 转发子帧 + 透传它的状态帧给上位机)。
      *    栈 8192: control 解析 + wiz_* 调用 + printf 缓冲较费栈。
      *    mpu_push_task / status_report_task 仍不启动 (无 MPU 数据源, 暂不回传状态)。 */
 #if W5500_ENABLE
@@ -2872,7 +3011,7 @@ static void start_components(void)
     console_init();
 
 #if W5500_ENABLE
-    ESP_LOGI(TAG, "=== [当前模式] 启动完成: W5500 + TCP Server 8080(上位机, 失联保护 500ms) + 水面电调(推进 IO41/42 + 反推方向线 IO39/40) + L298N滚筒 + 串口控制台 ===");
+    ESP_LOGI(TAG, "=== [当前模式] 启动完成: W5500 + TCP Server 8080(上位机)/8081(水下远端, 失联保护 500ms) + 水面电调(推进 IO41/42 + 反推方向线 IO39/40) + L298N滚筒 + 串口控制台 ===");
 #else
     ESP_LOGI(TAG, "=== [当前模式] 启动完成: 以太网已关停 + 水面电调(推进 IO41/42 + 反推方向线 IO39/40) + L298N滚筒 + 串口控制台 ===");
 #endif
