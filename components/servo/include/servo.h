@@ -88,8 +88,8 @@ typedef struct {
     int16_t  trim_us;       ///< 中位微调偏移 (µs), 默认 0
     uint16_t range_deg;     ///< **标称**角度满量程 (报文/上位机用): 180 / 360
     uint16_t phys_range_deg;///< **物理**行程 (°), 实测值: ch1=192, ch0=365; 0 = 同 range_deg
-    uint16_t limit_min_deg; ///< 软件行程下限 (**标称角**°), 0 = 不限
-    uint16_t limit_max_deg; ///< 软件行程上限 (**标称角**°), 0 = 取 range_deg
+    float    limit_min_deg; ///< 软件行程下限 (**标称角**°, 可带小数), 0 = 不限
+    float    limit_max_deg; ///< 软件行程上限 (**标称角**°, 可带小数), 0 = 取 range_deg
 } servo_cal_t;
 
 /**
@@ -130,7 +130,8 @@ esp_err_t servo_sleep_all(void);
  *
  * 注: 各通道实际使用的"出厂默认"由 servo.c 内的按通道默认表决定
  *     (ch0 360° 舵机实测量程 530~2730µs 对应 0~360°、中点 1630µs=180°;
- *      ch1 180° 舵机实测量程 600~2700µs 对应 0~180°、中点 1650µs=90°),
+ *      ch1 180° 舵机实测量程 600~2700µs 对应 0~180°、trim_us=-350、
+ *      中点 1650-350=1300µs=90°),
  *     复位某通道请用 servo_reset_cal().
  */
 servo_cal_t servo_get_default_cal(void);

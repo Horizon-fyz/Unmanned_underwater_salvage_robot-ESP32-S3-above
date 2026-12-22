@@ -73,7 +73,8 @@ typedef struct {
     float    pitch;         ///< 俯仰角 (°)
     float    yaw;           ///< 航向角 (°, 9 轴算法时为绝对航向)
     float    temperature;   ///< 温度 (℃)
-    uint64_t timestamp_us;  ///< 最近一次姿态数据到达时刻 (esp_timer us)
+    uint64_t timestamp_us;  ///< 最近一次任意 IMU 帧 (加计/陀螺/角度) 到达时刻 (esp_timer us)
+    uint64_t angle_us;      ///< 最近一次 0x53 姿态角帧到达时刻 (esp_timer us, 0 = 尚未收到)
     bool     valid;         ///< 是否已收到过数据
 } nav_imu_t;
 

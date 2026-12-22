@@ -5,13 +5,16 @@
     "board/esp32s3-builtin.cfg"
   ],
   "idf.customExtraVars": {
-    "IDF_TARGET": "esp32s3"
+    "IDF_TARGET": "esp32s3",
+    "IDF_TOOLS_PATH": "C:/Espressif"
   },
   "clangd.arguments": [
     "--background-index",
-    "--query-driver=**"
+    "--query-driver=**",
+    "--compile-commands-dir=c:\\Users\\Administrator\\Desktop\\code\\ESP32-S3-above\\build"
   ],
   "idf.flashType": "UART",
-  "idf.currentSetup": "F:\\.espressif\\v5.5.4\\esp-idf",
-  "idf.port": "COM4"
+  "idf.currentSetup": "C:/Espressif/frameworks/esp-idf-v5.5.4/",
+  "idf.port": "COM3",
+  "clangd.path": "C:\\Espressif\\tools\\esp-clang\\esp-19.1.2_20250312\\esp-clang\\bin\\clangd.exe"
 }

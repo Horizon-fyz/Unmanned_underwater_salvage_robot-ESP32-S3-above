@@ -107,7 +107,7 @@ esp_err_t gimbal_get_state(uint8_t ch, gimbal_state_t *st);
  * 无反馈保护 (重要):
  *   闭环依赖 gimbal_feed_attitude() 持续喂入实测角。若云台 MPU 未就绪、陀螺零偏
  *   标定失败或读数中断, 实测角会恒为 0 —— 那不是"真实水平"。照跑 PID 的话误差恒 0,
- *   输出会停在 0° 并被行程限位钳到下限 (ch1 = 30°), 把俯仰顶死。
+ *   输出会停在 0° 并被行程限位钳到下限 (ch1 = 38.58° / 700µs), 把俯仰顶死。
  *   因此超过 GIMBAL_FB_TIMEOUT_MS 没收到喂入时: **停 PID, 该轴送回标定中位**
  *   (中位脉宽 = (min_us+max_us)/2 + trim), 状态里 `nofb = true`; 反馈恢复后自动接管。
  *

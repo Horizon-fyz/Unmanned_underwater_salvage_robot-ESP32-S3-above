@@ -35,9 +35,10 @@ static const char *TAG = "gimbal";
  * 限幅小才能避免饱和结束后多推一把造成过冲。ki=0.5 时最多贡献 5°。 */
 #define GIMBAL_INTEG_LIMIT         10.0f
 
-/* 姿态反馈有效期 (ms): 超过这么久没收到 gimbal_feed_attitude() (100Hz 喂入),
- * 即判定为"无反馈" —— 云台 MPU 未就绪 / 零偏标定失败 / 读数中断。 */
-#define GIMBAL_FB_TIMEOUT_MS       200
+/* 姿态反馈有效期 (ms): 超过这么久没收到 gimbal_feed_attitude() 即判定为"无反馈"。
+ * 原云台 MPU6050 为 100Hz, 200ms 足够; 改用惯导模块时姿态角帧仅 5Hz (200ms/帧),
+ * 150~250ms 的抖动会误触发保护 ⇒ 放宽到 600ms (可容忍连续丢 2 帧)。 */
+#define GIMBAL_FB_TIMEOUT_MS       600
 
 static gimbal_limit_t s_limit[GIMBAL_CH_COUNT];
 static gimbal_state_t s_state[GIMBAL_CH_COUNT];
@@ -67,6 +68,9 @@ static float s_fb_sign[GIMBAL_CH_COUNT] = {
 static volatile float    s_meas_pitch   = 0.0f;
 static volatile float    s_meas_yaw     = 0.0f;
 static volatile uint64_t s_meas_feed_us = 0;    /* 0 = 从未喂过 */
+static volatile uint32_t s_meas_seq     = 0;    /* 每喂入一次 +1: 供多速率反馈(如惯导 5Hz)只在有新样本时跑 PID */
+static uint32_t          s_last_pid_seq[GIMBAL_CH_COUNT];
+static int64_t           s_last_pid_us[GIMBAL_CH_COUNT];
 
 /* 各轴是否处于"无反馈"状态 (只在状态切换时回中位/打日志, 避免 100Hz 刷屏) */
 static bool s_stab_nofb[GIMBAL_CH_COUNT];
@@ -90,7 +94,7 @@ static void gimbal_stab_step(uint8_t ch, float dt)
     /* ---- 无反馈保护: 不跑 PID, 该轴送回标定中位 ----
      * 云台 MPU 未就绪 / 零偏标定失败 / 读数中断时喂不进实测角, meas 会一直是
      * 0 —— 那不是"真实水平"。若照跑 PID, 误差恒 0 会让输出停在 0°, 被行程
-     * 限位钳到下限 (ch1 = 30°) 把俯仰顶死。这里停 PID + 回中位, 反馈恢复后自动接管。 */
+     * 限位钳到下限 (ch1 = 38.58° / 700µs) 把俯仰顶死。这里停 PID + 回中位, 反馈恢复后自动接管。 */
     if (!gimbal_fb_valid()) {
         st->nofb      = true;
         st->meas_phys = 0.0f;
@@ -166,7 +170,20 @@ static void gimbal_task(void *pvParameters)
         for (uint8_t ch = 0; ch < GIMBAL_CH_COUNT; ch++) {
             /* 闭环接管的通道: 由姿态闭环直接下发, 规划器不再插手 */
             if (s_stab[ch].enabled) {
-                gimbal_stab_step(ch, dt);
+                if (!gimbal_fb_valid()) {
+                    /* 反馈超时: 每拍都进保护分支(内部只在状态切换时回中位/打日志) */
+                    gimbal_stab_step(ch, dt);
+                } else if (s_meas_seq != s_last_pid_seq[ch]) {
+                    /* 有新反馈样本才跑一拍 PID (惯导 5Hz 时不会拿同一测量重复积分 20 次);
+                     * dt 用真实间隔, 使积分/微分在不同反馈频率下语义一致 */
+                    int64_t now_us = esp_timer_get_time();
+                    float    pdt   = (s_last_pid_us[ch] > 0)
+                                     ? (float)(now_us - s_last_pid_us[ch]) * 1e-6f : dt;
+                    if (pdt < 0.001f || pdt > 1.0f) pdt = dt;
+                    s_last_pid_us[ch]  = now_us;
+                    s_last_pid_seq[ch] = s_meas_seq;
+                    gimbal_stab_step(ch, pdt);
+                }
                 continue;
             }
 
@@ -309,6 +326,7 @@ void gimbal_feed_attitude(float pitch_phys_deg, float yaw_phys_deg)
     s_meas_pitch   = pitch_phys_deg;
     s_meas_yaw     = yaw_phys_deg;
     s_meas_feed_us = (uint64_t)esp_timer_get_time();   /* 供无反馈保护判定 */
+    s_meas_seq++;
 }
 
 esp_err_t gimbal_set_target_phys(uint8_t ch, float phys_deg)
@@ -336,6 +354,10 @@ esp_err_t gimbal_enable_stabilize(uint8_t ch, bool enable)
         if (s_stab[ch].enabled) {
             return ESP_OK;
         }
+        if (!gimbal_fb_valid()) {
+            ESP_LOGW(TAG, "ch%u 姿态闭环开启失败: 尚无有效姿态反馈 (先确认 hull/gs 有实测值)", ch);
+            return ESP_ERR_INVALID_STATE;
+        }
         float cur_cmd = 0.0f;
         if (servo_get_angle(ch, &cur_cmd) != ESP_OK) {
             return ESP_ERR_INVALID_STATE;
@@ -352,6 +374,9 @@ esp_err_t gimbal_enable_stabilize(uint8_t ch, bool enable)
         /* 复位无反馈标记: 由下一周期重新判定 (无反馈则回中位并打日志) */
         s_stab[ch].nofb = false;
         s_stab_nofb[ch] = false;
+        /* 让下一拍立刻用当前样本跑一次 PID (s_meas_seq-1 保证 != 当前 seq) */
+        s_last_pid_seq[ch] = s_meas_seq - 1;
+        s_last_pid_us[ch]  = 0;
         ESP_LOGI(TAG, "ch%u 姿态闭环开启: 目标锁定当前姿态 %.1f° (标称 %.1f°)",
                  ch, s_stab[ch].target_phys, cur_cmd);
     } else {

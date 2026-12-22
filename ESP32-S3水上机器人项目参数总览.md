@@ -12,14 +12,19 @@
 > 📌 **版本号规则** (v6.0 起执行): 🔴 破坏性变更 ⇒ **第一位 +1**; 🟡 非破坏的功能新增 ⇒ 第二位 +1; 🟢 修复/文档 ⇒ 第三位 +1。
 > 规则全文、各代际划分与**逐条回溯判定表**见 **§10 开头** (⚠️ 历史 v5.x 不重排)。
 
-> ⚠️ **现状**: 本工程固件当前为 **[当前模式]** —— 实跑 **W5500 + TCP Server 8080 (上位机内网操控) / 8081 (水下远端转发) + 水面推进电调 (2 路) + 反推方向线 (2 路, ⚠️ **暂时关闭**) + L298N 滚筒收放 + 惯导模块 (GPS + 10 轴 IMU) + **云台 (PCA9685 舵机 ch0/ch1)** + 串口控制台**; **6 个总开关: 4 个为 `1`, 2 个暂时关停** —— 已启用: `W5500_ENABLE` / `MOTOR_ENABLE` / `NAV_ENABLE` / `SERVO_ENABLE`; 关停: `MPU6050_ENABLE = 0` (**云台 MPU 关停**: 不初始化/不自检, 姿态解算任务不启动, 上位机「主控 MPU」自动停发) 与 `REV_ESC_ENABLE = 0` (**反推暂时关闭**: 负油门按 0 (停) 处理, 方向线只保持正向半区); 另有 `TEST_MODE = 0` = 云台**纯开环** (不开闭环、开机不自动动作、不依赖 MPU 反馈); **8081 远端转发已启用 (v9.3)** ⇒ **control 转发子帧已在用** (上位机帧按 flags bit1 转 8B 子帧发水下); (**状态回传已启用**: MPU `type=0x01` 20Hz (v8.1) + GPS `type=0x04`/`type=0x05` 各 2Hz (v9.1) + 远端沉浮状态 `type=0x03` 2Hz 透传 (v9.3, 需水下在线))。
+> ⚠️ **现状 (最新临时测试模式)**: 当前测试 **电机 PWM (推进 + 反推刹车)** —— `MOTOR_ENABLE = 1`、`REV_ESC_ENABLE = 1`: 初始化 4 路电调:
+> 推进 **ESC1=IO41(左) / ESC2=IO42(右)** 油门线映射 0%=1100µs 停, 1~100%=1141~1940µs (**正/反推速度都由推进线决定**);
+> 方向档位 **REV1=IO39(左) / REV2=IO40(右)** **只有两档**: **1340µs=完全正, 1790µs=完全负** (**不算油门**);
+> 实际输出由 `esc_ramp_task` (50Hz) 渐变/换向: 同向按斜率渐缓逼近目标; 换向时先渐缓降到 0 (1100µs) → 切换 1340↔1790 → 零油门保持 100ms → 再按斜率升到目标油门 (加速 50%/s, 减速 80%/s);
+> `MOTOR_L298N_ENABLE = 0` ⇒ L298N 滚筒 IO38/47/48 不初始化; 其余全部关停: `SERVO_ENABLE = 0` (PCA9685/云台舵机/闭环不初始化)、`MPU6050_ENABLE = 0`、`NAV_ENABLE = 0`、`NAV_GIMBAL_FB_ENABLE = 0`、`W5500_ENABLE = 0`、`TEST_MODE = 0`。
+> 控制逻辑为摇杆控制 (TCP speed/yaw → 左右目标; 控制台 `l/r <-100~100>` 或裸数字走同一目标入口), `pw`/`cal` 手动直出会暂停渐变任务; 恢复其他功能时把对应总开关置回 `1` 即可 (下方表格为各模块完整功能说明, 当前开关状态以本段与 §0 开关表为准)。
 >
 > 🔄 **v6.0 起感知硬件只剩一块惯导模块** (一条 UART2 同时给姿态与 GPS): 旧的 `components/gps` **组件已删除** (NMEA-0183/UART1 TX=2/RX=1/PPS=3; **其中 1/2 于 v7.0 归惯导模块**, GPIO3 空闲), `components/imu` 里旧的"船体亚博 10 轴 IMU"代码 (`7E 23` 请求式 UART / I2C WIT 0x50) **也已删除**, 该组件现在只剩云台 MPU6050。惯导模块细节见 **§7.10**, GPS 数据来源见 **§7.8**, imu 组件见 **§7.5**。
 >
 > | 分类 | 内容 |
 > |---|---|
-> | **已启用** | **W5500 以太网 + TCP Server 8080** (静态 IP `192.168.29.10/24`; 收上位机 16B 控制帧 → **差速混合驱动 4 路电调**, `bucket_speed` → L298N 滚筒; **500ms 失联保护**; 控制台 `net` 查状态, 见 §2 / §6) + **水面推进电调 2 路 + 反推方向线 2 路** (推进 ESC1/ESC2 = **IO41 左 / IO42 右**; 反推方向线 REV1/REV2 = **IO39 左 / IO40 右**; 好盈 SkyWalker V2 "**反推刹车**"接线 —— 方向线只给 0/100% 两个方向位, 速度全走油门线; 50Hz, 1100µs=停 / 1141~1940µs=油门; ⚠️ **反推暂时关闭** `REV_ESC_ENABLE=0` ⇒ 负油门按 0 (停) 处理, 方向线只保持在正向半区 (1100µs); 控制台 `l/r <0~100>` / 裸数字 / TCP) + **L298N 滚筒收放电机** (ENA=IO38 5kHz PWM / IN1=IO48 / IN2=IO47; 控制台 `m <-100~100>` 或 TCP `bucket_speed`) + **惯导模块** (**亚博 GPS + 10 轴 IMU 惯导组合** —— 硬件是两块板, 官方融合成**一条 UART2**(ESP32 RX=IO1 / TX=IO2 @9600, 维特 WIT `0x55` 主动上报); 一台机器一次给出**姿态 + GPS**; 控制台 `nav` 查状态 / `gps` 看定位 / `hull` 看姿态, 见 §7.10) + **云台** (PCA9685 舵机 ch0/ch1 = **I2C1 IO16/17**, 地址 0x40, 开机回中; **手动摆位有两条路** —— 控制台 `st` / `p` / `n` / `z` / `t` / `ck` / `sc` / `sl` / `gs` (见 §7.9) 与 **上位机「云台手动」两个拖动条 (cmd=0x12, v9.2, 见 §2.2)**, 两者都走 `servo_set_angle()` 受标定+限位约束; ⚠️ 云台 MPU6050 **暂时废弃** `MPU6050_ENABLE=0` ⇒ 不初始化/不自检, `ge`/`gt`/`gp` 闭环**没有反馈源**; `TEST_MODE=0` = 云台**开环**, 开机不自动动作, 见 §7.6) + **状态回传 (主控 → 上位机, 8080)**: 云台 MPU6050 原始 6 轴 → 16B `0xBB 0x66` **type=0x01**, **20Hz** (v8.1; 由 `attitude_task` 存快照、`tcp_server_task` 发送, 见 §7.5.5; ⚠️ **`MPU6050_ENABLE=0` 时无数据源 ⇒ 自动停发, 面板恒 `--`**) + **GPS** → `type=0x04` 定位 / `type=0x05` 运动+精度+时间, **各 2Hz** (v9.1; 数据取自惯导模块, 布局见 §2.4, 见 §7.10) + **8081 水下远端转发 (v9.3)** (socket 1 监听 8081, 供水下 ESP32-S3-below (**纯 TCP Client**, 主动连 `.10:8081`) 接入; 上位机帧按 `flags bit1` 转 **8B 子帧**发下去: `0x10` 电机 / `0x11` 沉浮 / **`0x13` 沉浮手动推力 (v9.4)** / `0x20` 急停; 收远端的 **16B 状态帧 `type=0x02`/`type=0x03`** 经 `tcp_server_forward_mpu_to_host()` **原样透传**给上位机; ⚠️ **远端未接入时指令直接丢弃、不缓存**; 控制台 `net` 看接入状态) + **下潜/上升 (v9.4, 纯手动)**: 上位机「**沉浮手动推力**」面板 (`cmd=0x13`, 水下沉浮 3 路) + 「**滚筒收放**」面板 (`cmd=0x10` 的 `bucket_speed`, 水面 L298N 收放绳) 两者配合 —— 原来的「沉浮控制 (cmd=0x11)」目标深度面板**已删除** + 串口标定控制台 (**板载原生 USB / USB-Serial/JTAG**) |
-> | **暂时关停** (调试开关, 见 `main.c` 顶部) | **① 云台 MPU6050 + 姿态解算 (`MPU6050_ENABLE = 0`)** —— 不初始化、不做地址自检、不读有效性 (不会再有 `0x68 无应答` 之类的 ERROR), `attitude_task` 不创建 ⇒ 「主控 MPU」回传停发、云台闭环没有反馈源; 重新启用只需把该宏置回 `1` (云台 MPU 接上即可)。**② 反推电调方向线 (`REV_ESC_ENABLE = 0`)** —— 负油门按 0 (停) 处理 (船不能倒退, 转向只能靠两侧推力差), 方向线 IO39/IO40 仍初始化并保持在 1100µs 正向半区。其余 4 个总开关 (`W5500_ENABLE` / `MOTOR_ENABLE` / `NAV_ENABLE` / `SERVO_ENABLE`) **全部为 `1`**; 要临时关停别的就置 `0` (⚠️ 但 v6.0 已删除的旧 GPS 组件与旧"亚博 10 轴 IMU"UART 代码**无法再退回**) |
+> | **已启用** | **W5500 以太网 + TCP Server 8080** (静态 IP `192.168.29.10/24`; 收上位机 16B 控制帧 → **差速混合驱动 4 路电调**, `bucket_speed` → L298N 滚筒; **500ms 失联保护**; 控制台 `net` 查状态, 见 §2 / §6) + **水面推进电调 2 路 + 反推刹车 2 路** (推进 ESC1/ESC2 = **IO41 左 / IO42 右**: 0%=1100µs 停, 1~100%=1141~1940µs; 反推刹车 REV1/REV2 = **IO39 左 / IO40 右**: 0%=1340µs 无刹车, 1~100%=1340~1790µs 刹车力度映射; 50Hz; 控制台 `l/r <-100~100>` / 裸数字 / TCP) + **L298N 滚筒收放电机** (ENA=IO38 5kHz PWM / IN1=IO48 / IN2=IO47; 控制台 `m <-100~100>` 或 TCP `bucket_speed`) + **惯导模块** (**亚博 GPS + 10 轴 IMU 惯导组合** —— 硬件是两块板, 官方融合成**一条 UART2**(ESP32 RX=IO1 / TX=IO2 @9600, 维特 WIT `0x55` 主动上报); 一台机器一次给出**姿态 + GPS**; 控制台 `nav` 查状态 / `gps` 看定位 / `hull` 看姿态, 见 §7.10) + **云台** (PCA9685 舵机 ch0/ch1 = **I2C1 IO16/17**, 地址 0x40, 开机回中; **手动摆位有两条路** —— 控制台 `st` / `p` / `n` / `z` / `t` / `ck` / `sc` / `sl` / `gs` (见 §7.9) 与 **上位机「云台手动」两个拖动条 (cmd=0x12, v9.2, 见 §2.2)**, 两者都走 `servo_set_angle()` 受标定+限位约束; ⚠️ 云台 MPU6050 **暂时废弃** `MPU6050_ENABLE=0` ⇒ 不初始化/不自检, `ge`/`gt`/`gp` 闭环**没有反馈源**; `TEST_MODE=0` = 云台**开环**, 开机不自动动作, 见 §7.6) + **状态回传 (主控 → 上位机, 8080)**: 云台 MPU6050 原始 6 轴 → 16B `0xBB 0x66` **type=0x01**, **20Hz** (v8.1; 由 `attitude_task` 存快照、`tcp_server_task` 发送, 见 §7.5.5; ⚠️ **`MPU6050_ENABLE=0` 时无数据源 ⇒ 自动停发, 面板恒 `--`**) + **GPS** → `type=0x04` 定位 / `type=0x05` 运动+精度+时间, **各 2Hz** (v9.1; 数据取自惯导模块, 布局见 §2.4, 见 §7.10) + **8081 水下远端转发 (v9.3)** (socket 1 监听 8081, 供水下 ESP32-S3-below (**纯 TCP Client**, 主动连 `.10:8081`) 接入; 上位机帧按 `flags bit1` 转 **8B 子帧**发下去: `0x10` 电机 / `0x11` 沉浮 / **`0x13` 沉浮手动推力 (v9.4)** / `0x20` 急停; 收远端的 **16B 状态帧 `type=0x02`/`type=0x03`** 经 `tcp_server_forward_mpu_to_host()` **原样透传**给上位机; ⚠️ **远端未接入时指令直接丢弃、不缓存**; 控制台 `net` 看接入状态) + **下潜/上升 (v9.4, 纯手动)**: 上位机「**沉浮手动推力**」面板 (`cmd=0x13`, 水下沉浮 3 路) + 「**滚筒收放**」面板 (`cmd=0x10` 的 `bucket_speed`, 水面 L298N 收放绳) 两者配合 —— 原来的「沉浮控制 (cmd=0x11)」目标深度面板**已删除** + 串口标定控制台 (**板载原生 USB / USB-Serial/JTAG**) |
+> | **暂时关停** (调试开关, 见 `main.c` 顶部) | **当前启用 4 路电调 (`MOTOR_ENABLE = 1`, `REV_ESC_ENABLE = 1`: 推进 ESC1=IO41 / ESC2=IO42 映射 1100~1940µs; 反推刹车 REV1=IO39 / REV2=IO40 映射 1340~1790µs), `MOTOR_L298N_ENABLE = 0` (L298N IO38/47/48 不初始化)**: **`SERVO_ENABLE = 0`** (PCA9685/舵机/云台规划不初始化)、**`MPU6050_ENABLE = 0`**、**`NAV_ENABLE = 0`**、**`NAV_GIMBAL_FB_ENABLE = 0`**、**`W5500_ENABLE = 0`** (不初始化 W5500、不等 link up、不创建 tcp_server_task); `TEST_MODE = 0`。要恢复对应功能把该宏置回 `1` 即可 (`MOTOR_L298N_ENABLE = 1` 恢复 L298N; ⚠️ 但 v6.0 已删除的旧 GPS 组件与旧"亚博 10 轴 IMU"UART 代码**无法再退回**) |
 > | **暂未启用** | `status_report_task` (v5.12 已删实现, 无数据源)。**8081 远端转发已于 v9.3 启用**, 见上行; **沉浮手动推力 cmd=0x13 已于 v9.4 启用**。⚠️ 水下的两个限制: 水下 `MS5837_ENABLE=0` ⇒ `cmd=0x11` 目标深度只记录、深度环不动作 (§9) —— **沉浮现在只能走 `cmd=0x13` 手动推力**; 水下**没有失联保护** ⇒ 与主控断开后保持最后一条指令 (待办) |
 >
 > 因此下文 **§2 / §6 / §8 / §9 的协议与网络参数已按实况更新** (8080 与 8081 **均已启用**, 状态回传含 8080 的 MPU/GPS 与 8081 透传的远端沉浮状态);
@@ -171,9 +176,9 @@
 > | 11-14 | reserved | uint8 | 保留 |
 >
 > - **本地执行**: 主控对置位通道调 `servo_set_angle()` —— 与控制台 `g` 走同一条路, **受标定 + 软件行程限位约束**
->   (ch1 出厂 30~150°, 越界自动钳住); 只在**角度变化**时才写 I2C (拖动条会连发同一值)。
+>   (ch1 出厂 38.58~141.43° = 700~1900µs, 越界自动钳住); 只在**角度变化**时才写 I2C (拖动条会连发同一值)。
 > - **向后兼容**: 老上位机不发这个 cmd, 即使发了 `ch_mask=0` 也什么都不做 ⇒ 不会有误动作。
-> - **上位机实现**: `tools/tcp_console.py` 「云台手动」面板的两个拖动条 (ch0 0~360°, ch1 30~150°),
+> - **上位机实现**: `tools/tcp_console.py` 「云台手动」面板的两个拖动条 (ch0 0~360°, ch1 38.58~141.43° = 700~1900µs),
 >   **拖动即发** (`send_now`, 不走 20Hz 控制帧循环), 需勾选「启用下发」才会真的发。
 > - ⚠️ **失联保护只归零电机, 不碰舵机** (PCA9685 自己维持 PWM); 要舵机也回中得手动点「急停」或控制台 `z`。
 
@@ -332,20 +337,19 @@
 主节点收到控制帧 (speed, yaw) 后, 进行差速混合并执行本地电机:
 
 ```
-left  = clamp(speed + yaw, -100, +100)  →  >0 左推进: 油门线 ESC1 (IO41) 给速度, 方向线 REV1 (IO39) = 0% (正向半区)
-                                            <0 左反推: 方向线 REV1 (IO39) = 100% (反转半区), 油门线 ESC1 (IO41) 给 |v|%
-right = clamp(speed - yaw, -100, +100)  →  同上, 右路 = 油门线 ESC2 (IO42) + 方向线 REV2 (IO40)
+left  = clamp(speed + yaw, -100, +100)  →  >0 左推进: 推进 ESC1 (IO41) 给 v% 油门 (1141~1940µs), 刹车线 REV1 (IO39)=1340µs
+                                            <0 左反推: 推进 ESC1 (IO41) 给 |v|% 油门 (1141~1940µs), 方向档位线 REV1 (IO39)=1790µs 完全负
+right = clamp(speed - yaw, -100, +100)  →  同上, 右路 = 推进 ESC2 (IO42) + 方向档位线 REV2 (IO40)
 bucket_speed (-100~+100)                →  L298N 滚筒收放电机 (IO38/48/47)
                                             >0 收, <0 放, 0 停
 ```
 
-> 反推是**独立的方向线** (好盈 SkyWalker V2 "反推刹车"接线, 见 §4.1): 方向线只发 **0% / 100%** 两个方向位,
-> 速度全由**油门线**给 —— 触发反转时电调先刹停, 再按油门量反转加速。
-> ⚠️ **反推当前暂时关闭 (main.c `REV_ESC_ENABLE=0`)**: 负值一律按 **0 (停)** 处理 (上面两条 `<0` 的路径不生效),
-> 方向线只保持在 1100µs (正向半区) ⇒ **只能在前进方向做差速, 不能反向 / 不能靠一侧反转原地转向**。
-> 恢复方法: `REV_ESC_ENABLE` 置 `1` (且电调参数"刹车类型"要设为**反推刹车**)。
-> 转向示例: 杆推到最右 (speed=0, yaw=+50) ⇒ 正常是 左 +50 推进 / 右 −50 反推 (原地右转);
-> **反推关闭时变成 左 +50 推进 / 右 0** ⇒ 以左桨为圆心的右转弧线 (不是原地转)。
+> 方向档位通道 (REV1/REV2 = IO39/IO40) **只有两档, 且不算油门**: **1340µs=完全正, 1790µs=完全负**;
+> **油门完全由推进线 (IO41/IO42) 决定**。实际输出为 50Hz 渐变状态机 (`esc_ramp_task`):
+> 同向时油门按斜率渐缓输出 (加速 `ESC_RAMP_UP_PCT_PER_S=50%/s`, 减速 `ESC_RAMP_DOWN_PCT_PER_S=80%/s`);
+> 换向时: 先渐缓降到 0 (1100µs) → 在零油门切换档位 (1340↔1790) → 零油门保持 `ESC_DIR_SWITCH_HOLD_MS=100ms`
+> → 再按加速斜率升到目标油门。当前 `REV_ESC_ENABLE=1`; 前提: 电调参数"刹车类型"需设为**反推刹车**。
+> 转向示例: 杆推到最右 (speed=0, yaw=+50) ⇒ 左 +50 推进 / 右 −50 反推 (原地右转), 反向过程自动渐变。`pw`/`cal` 手动直出会暂停渐变任务。
 
 远端收到 8B 子帧后, 做**完全相同**的混合 (**v9.3 起主控 8081 转发已启用, 该路径实际生效**):
 
@@ -372,9 +376,11 @@ bucket_speed = (int8_t)frame[6]  (-100~+100, 0=停)  → 远端 L298N 铲斗电�
 | tcp_server_task | main.c | 5 | 8192 | 轮询 (≥2ms) | **当前运行** — **socket 0 监听 8080**: 收上位机 16B 控制帧 → 回调差速混合驱动电调/滚筒; **socket 1 监听 8081**: 收水下远端接入, 按 `flags bit1` 把上位机帧转 **8B 子帧**发下去、把远端 16B 状态帧原样透传回上位机 (v9.3); 内含 **500ms 失联保护** (超时全停, 只针对 8080); 循环里还按帧率**回传状态** —— MPU `type=0x01` 20Hz (v8.1) + GPS `type=0x04/0x05` 各 2Hz (v9.1, §7.10.8) |
 | attitude_task | main.c | 5 | 4096 | 10ms (100Hz) | 读云台 MPU6050 + Madgwick 姿态解算; 发布 `s_att_*` 并 `gimbal_feed_attitude()` 喂闭环 (**云台 MPU 关停时不创建**) |
 | gimbal_task | gimbal.c | 4 | 3072 | 10ms (100Hz) | 云台运动规划 + 姿态闭环 PID 下发 (由 `gimbal_init()` 创建; **PCA9685 关停时不创建**) |
-| nav_task | nav.c | 4 | 3072 | UART 阻塞读 (50ms 超时) | 惯导模块 UART2 接收/解析 (维特 WIT `0x55` 协议主动上报), 由 `nav_init()` **内部创建**; **`NAV_ENABLE=1` 时创建 (当前启用)** (见 §7.10) |
+| nav_task | nav.c | 4 | 3072 | UART 阻塞读 (50ms 超时) | 惯导模块 UART2 接收/解析 (维特 WIT `0x55` 协议主动上报), 由 `nav_init()` **内部创建**; **`NAV_ENABLE=1` 时创建 (当前已启用)** (见 §7.10) |
 | nav_gps | main.c | 4 | 4096 | 1000ms | 惯导模块 GPS 1Hz 日志 (默认静默, `gps 1` 打开; **仅 `NAV_ENABLE=1` 时创建**) |
 | nav_att | main.c | 4 | 4096 | 100ms (10Hz) | 惯导模块姿态日志 (**默认关**, `hull 1` 开 / `hull 0` 关; 无参 `hull` 读一帧; **仅 `NAV_ENABLE=1` 时创建**) |
+| nav_fb | main.c | 4 | 3072 | 10ms 轮询 (1 tick) | 备选反馈源 **惯导姿态 → 云台 PID**: 检测 0x53 新帧 (`angle_us`) 后调 `gimbal_feed_attitude(pitch, yaw)`; **当前 `NAV_GIMBAL_FB_ENABLE=0` 不创建** (`NAV_ENABLE=1 && NAV_GIMBAL_FB_ENABLE=1 && MPU6050_ENABLE=0` 时才创建); ⚠️ CONFIG_FREERTOS_HZ=100 下不能用 5ms (pdMS_TO_TICKS 截成 0 会饿死 IDLE 触发 Task WDT) |
+| telemetry_task | main.c | 3 | 4096 | 50ms 开启时 (20Hz) | PID 实时遥测任务: 控制台 `mon 1` 开启后输出 `$PID,...` CSV (MPU 姿态 / 惯导 hull / ch0+ch1 闭环状态与 PID 参数), 供 `tools/pid_monitor.py` 绘图; 默认静默 |
 | servo_ch0_test_task | main.c | 4 | 3072 | 常驻 | ch0 (360°) 档位扫描 (默认关, `t0 1` 开启) |
 | servo_ch1_test_task | main.c | 4 | 3072 | 常驻 | ch1 (180°) 角度扫描 (默认关, `t1 1` 开启) |
 | gimbal_stab_test_task | main.c | 4 | 4096 | 500ms 打印 | 云台闭环自稳测试 (`TEST_MODE==4`), 开机自动开 ch1 俯仰闭环 —— **当前 `TEST_MODE=0`, 不创建** (云台不靠 MPU) |
@@ -402,13 +408,13 @@ bucket_speed = (int8_t)frame[6]  (-100~+100, 0=停)  → 远端 L298N 铲斗电�
 
 | 功能组 | 名称 | 引脚 | 文件 | 说明 | 状态 |
 |---|---|---|---|---|---|
-| **推进电调+反推方向线 (右排 4 连)** | ESC1_PWM_GPIO | GPIO41 | motor.c | **左推进油门线** PWM (50Hz) | ✅ |
-| | ESC2_PWM_GPIO | GPIO42 | motor.c | **右推进油门线** PWM (50Hz) | ✅ |
-| | REV1_PWM_GPIO | GPIO39 | motor.c | **左反推方向线** PWM (50Hz) — ⏸ 反推暂时关闭, 只保持 1100µs 正向半区 | ⏸ |
-| | REV2_PWM_GPIO | GPIO40 | motor.c | **右反推方向线** PWM (50Hz) — ⏸ 同上 | ⏸ |
-| **L298N (右排 48/47 + 38)** | L298N_IN1_GPIO | GPIO48 | motor.c | L298N 方向 1 | ✅ |
-| | L298N_IN2_GPIO | GPIO47 | motor.c | L298N 方向 2 | ✅ |
-| | ENA_PWM_GPIO | GPIO38 | motor.c | L298N 调速 PWM (5kHz) | ✅ |
+| **推进电调+反推刹车线 (右排 4 连)** | ESC1_PWM_GPIO | GPIO41 | motor.c | **左推进油门线** PWM (50Hz): 0%=1100µs, 1~100%=1141~1940µs | ✅ |
+| | ESC2_PWM_GPIO | GPIO42 | motor.c | **右推进油门线** PWM (50Hz): 同上 | ✅ |
+| | REV1_PWM_GPIO | GPIO39 | motor.c | **左反推方向档位线** PWM (50Hz): **只有两档 1340µs=完全正 / 1790µs=完全负** (不算油门; 换向时先降油门到0再切档) | ✅ |
+| | REV2_PWM_GPIO | GPIO40 | motor.c | **右反推方向档位线** PWM (50Hz): 同上 | ✅ |
+| **L298N (右排 48/47 + 38)** | L298N_IN1_GPIO | GPIO48 | motor.c | L298N 方向 1 (⏸ 当前 `MOTOR_L298N_ENABLE=0`, 不初始化) | ⏸ |
+| | L298N_IN2_GPIO | GPIO47 | motor.c | L298N 方向 2 (⏸ 同上) | ⏸ |
+| | ENA_PWM_GPIO | GPIO38 | motor.c | L298N 调速 PWM (5kHz) (⏸ 同上) | ⏸ |
 | **I2C1 (左排相邻)** | SERVO_I2C1_SDA | **GPIO16** | servo.c | **PCA9685 (0x40) + 云台 MPU6050 (0x68) SDA** (v5.11.2 起共线; **v8.0 从 GPIO21 挪来** —— 当时误判 21 是板载 WS2812 数据脚, 真正原因是"21 不再是必要的", 见下面两行的更正) | ✅ |
 | | SERVO_I2C1_SCL | GPIO17 | servo.c | 同上 SCL | ✅ |
 | **GPIO21**<br>⬜ 空闲 | — | GPIO21 | — | **v8.1 起不再占用**: v8.0 曾把它当"候选灯脚"钉低, 但板载灯实测在 **GPIO26** (见下行) ⇒ GPIO21 恢复为**普通空闲脚** (I2C1 SDA 已挪到 GPIO16) | ⬜ 空闲 |
@@ -442,8 +448,8 @@ bucket_speed = (int8_t)frame[6]  (-100~+100, 0=停)  → 远端 L298N 铲斗电�
 |---|---|---|---|---|---|
 | ESC1 (左推进 油门线) | GPIO41 | Timer0 | Channel0 | 50 Hz | 13 bit |
 | ESC2 (右推进 油门线) | GPIO42 | Timer0 | Channel1 | 50 Hz | 13 bit |
-| REV1 (左反推 方向线) | GPIO39 | Timer0 | Channel2 | 50 Hz | 13 bit |
-| REV2 (右反推 方向线) | GPIO40 | Timer0 | Channel3 | 50 Hz | 13 bit |
+| REV1 (左反推方向档位) | GPIO39 | Timer0 | Channel2 | 50 Hz | 13 bit |
+| REV2 (右反推方向档位) | GPIO40 | Timer0 | Channel3 | 50 Hz | 13 bit |
 | L298N ENA | GPIO38 | Timer1 | **Channel4** | 5 kHz | 13 bit |
 
 > 依据 `motor_get_default_config()`; ESP32-S3 LEDC 共 8 通道 (0~7), 4 路电调已占满 0~3。
@@ -452,7 +458,8 @@ bucket_speed = (int8_t)frame[6]  (-100~+100, 0=停)  → 远端 L298N 铲斗电�
 
 ## 5. W5500 以太网参数 (v5.12: 已启用, `W5500_ENABLE=1`)
 
-> ✅ **当前启用**: `main.c` 的 `#define W5500_ENABLE 1` —— `wiznet_manager_init()` 与 "等待 link up + 打印 IP/掩码/网关" 均生效, 上电即配置静态 IP。
+> ⏸ **当前暂时关停 (`W5500_ENABLE=0`)**: 不初始化 W5500、不等 link up、不创建 `tcp_server_task`; 恢复时把 `main.c` 的该宏置回 `1`。
+> ✅ 启用时 (`W5500_ENABLE 1`): `wiznet_manager_init()` 与 "等待 link up + 打印 IP/掩码/网关" 均生效, 上电即配置静态 IP。
 > ⚠️ 网线未插则 **30s 超时后告警继续启动** (不阻塞其他功能), 插上后 `net` 命令可查链路状态。
 > ✅ **v9.3 起 8081 (远端) 也已启用**: `tcp_server_task` 同时 open socket 0 (8080 上位机) 与 socket 1 (8081 远端), 并注册了 `control_set_forward_callback()`; `status_report_task` 仍不创建 (§6)。**主控侧 MPU 回传** (v8.1, 20Hz, `type=0x01`) 代码在跑但因 `MPU6050_ENABLE=0` 无数据源;**远端帧从 8081 进来会被 `tcp_server_forward_mpu_to_host()` 原样透传给上位机**。
 > 下表均为已生效的链路层参数。
@@ -509,7 +516,7 @@ bucket_speed = (int8_t)frame[6]  (-100~+100, 0=停)  → 远端 L298N 铲斗电�
 | gimbal | components/gimbal/ | 云台**运动规划** (速度/加速度受限轨迹) + **姿态闭环 PID 自稳** | gimbal_init, gimbal_move_to, gimbal_set_limit, gimbal_feed_attitude, gimbal_enable_stabilize, gimbal_set_target_phys, gimbal_set_pid, gimbal_set_fb_sign (**详见 §7.7**) |
 | **nav** | components/nav/ | **🆕 v6.0 惯导模块** (亚博 GPS + 10 轴 IMU **一体**): 维特 WIT `0x55` 协议**主动上报**, 单条 **UART2** (1/2 @ **9600**), 11B 定长帧解析 (姿态 + GPS 一套快照), 启动按需写 RSW/RRATE (波特率自扫描) | nav_get_default_config, nav_init, nav_is_ready, nav_read_imu, nav_read_gps, nav_get_stats (**详见 §7.10**) |
 | wiznet / wiznet_spi | components/wiznet/ | W5500 驱动 (板载, SPI2: 13/11/12/14, RST=9, INT=10) — ✅ **当前 `W5500_ENABLE=1` 已启用**: 初始化 + 拿 IP + TCP Server **8080 收控制帧** + **8081 远端转发** (§0/§5/§6) | wiznet_manager_init, is_link_up, get_ip_info; wiznet_spi_init, wiznet_spi_check_int |
-| motor | components/motor/ | **电调: 推进油门线 41/42 + 反推方向线 39/40 (⏸ 反推暂时关闭, `REV_ESC_ENABLE=0`) + L298N 滚筒 (38/48/47) — ✅ 当前 `MOTOR_ENABLE=1` 已启用**; LEDC 通道分配见 §4.1 | motor_init, motor_set_esc_throttle, motor_set_dc_speed, motor_emergency_stop |
+| motor | components/motor/ | **电调: 推进 41/42 (1100~1940µs 油门) + 方向档位 39/40 (仅两档 1340=完全正 / 1790=完全负) + L298N 滚筒 (38/48/47)**; ✅ 当前 `MOTOR_ENABLE=1`, `REV_ESC_ENABLE=1`, `MOTOR_L298N_ENABLE=0` ⇒ 初始化 4 路电调, L298N 不初始化; 50Hz 渐变/换向状态机在 `main.c` (`esc_ramp_task`); LEDC 通道分配见 §4.1 | motor_init, motor_set_esc_throttle, motor_set_dc_speed, motor_emergency_stop |
 | control | components/control/ | 16B 帧协议 (v3.0 沉浮: cmd=0x11 + type=0x03) — **已启用: 只解析协议, 通过回调交出 `ctrl_command_t` (§0/§2.7)**; **v9.3 起双解析器** (8080 上位机 / 8081 远端各一套) | control_process, control_process_remote, control_reset, control_reset_remote, **control_set_local_callback**, **control_set_forward_callback**, control_build_*_frame |
 | ~~status_led~~ | ~~components/status_led/~~ | **v5.10.0 已删除** (新板无板载 LED) | — |
 | ~~rdk_uart~~ | ~~components/rdk_uart/~~ | **v5.8.0 已删除** (RDK X5 UART 方案作废) | — |
@@ -538,9 +545,9 @@ bucket_speed = (int8_t)frame[6]  (-100~+100, 0=停)  → 远端 L298N 铲斗电�
 > ✅ **v5.11.2 保留**: PCA9685 探测失败时 `servo_init()` **不再 `i2c_driver_delete()` 删掉 I2C1** —— 总线保留给云台 MPU, 插好后 `scan` 能在线重探, 不必重启。
 > 此时 servo 自身功能关闭 (`servo_is_ready() == false`, servo API 一律返回 `ESP_ERR_INVALID_STATE`, 不会往不存在的芯片写数据)。
 
-> ⏸ **云台 (GIMBAL) 角色当前暂时关停**: `main.c` 的 `#define MPU6050_ENABLE 0` ⇒ **不调用** `imu_init_role(IMU_ROLE_GIMBAL)` —— 不初始化、不做地址自检、不读有效性, **不会**再出现引脚自检、`地址 0x68 无应答`、`未找到 MPU6050` 这一串 ERROR; `imu` 命令显示 `gimbal  未就绪`; `attitude_task`(100Hz 姿态解算) 不创建 ⇒ ① 上位机「主控 MPU」面板恒 `--`; ② 云台闭环 `ge`/`gt`/`gp` **没有反馈源**。
-> 云台当前的操作方式是**手动摆位**: 控制台 `p`/`g`/`n`/`z` 或**上位机「云台手动」两个拖动条 (cmd=0x12, v9.2)** —— 见 §2.2 / §7.9。
-> 想恢复姿态功能: 把 `MPU6050_ENABLE` 置回 `1` 并把云台 MPU6050 接好 (同一条 I2C1, 0x68) 即可。
+> ✅ **云台 (GIMBAL) 角色当前已启用 (`MPU6050_ENABLE = 1`)**: `imu_init_role(IMU_ROLE_GIMBAL)` 初始化云台 MPU6050 (I2C1 共用总线, 0x68, SDA=16/SCL=17), `attitude_task`(100Hz Madgwick) 运行并发布 `s_att_*`; 解算结果通过 `gimbal_feed_attitude(pitch, yaw)` 喂给云台 PID 闭环 (**严格对应云台自身姿态**)。⚠️ 开机后需约 4s 陀螺零偏标定 (保持云台静止), 标定完成前 `ge` 会提示尚无有效反馈。
+> 惯导模块 (`NAV_ENABLE = 1`) 只负责船体方位测定 (`hull`/`nav` 与遥测显示), **不参与云台 PID 反馈** (`NAV_GIMBAL_FB_ENABLE = 0`)。
+> 关停方式: `MPU6050_ENABLE` 置 `0` 时不初始化/不自检, `attitude_task` 不创建, `imu` 命令显示 `gimbal 未就绪`; 云台仍可手动摆位 (`p`/`g`/`n`/`z`)。
 
 > 🔎 **地址排查工具**: `scan` 对 VERSION(0x2E) **连读两次比对** —— 真器件版本号是常量, 两次不一致会标 `**不一致 => 疑似伪应答**` 且不再被采用 (上拉不足 / 有未供电芯片拖线 / 串扰都会造成伪应答)。
 > （v5.11.2 的 `hull addr <0xXX>` 指定地址重探命令**已随 UART/I2C 多后端一起删除**, 见 §7.9。）
@@ -650,9 +657,11 @@ void         imu_deinit(void);
 | 通道 | 用途 | min_us | max_us | 标称 range_deg | 物理 phys_range_deg | trim_us | 行程限位 (标称角) |
 |---|---|---|---|---|---|---|---|
 | **ch0** | 360° 位置舵机 (平面旋转) | 530 | 2730 | 360 | 365 | 0 | 不限 (0~360) |
-| **ch1** | 180° 位置舵机 (俯仰) | 600 | 2700 | 180 | 192 | 0 | **30~150** |
+| **ch1** | 180° 位置舵机 (俯仰) | 600 | 2700 | 180 | 192 | **-350** | **38.58~141.43**（对应 **700~1900µs**） |
 
-- **中点脉宽** = (min_us + max_us)/2 + trim_us → ch0 = 1630µs (180°), ch1 = 1650µs (90°)。
+- **中点脉宽** = (min_us + max_us)/2 + trim_us → ch0 = 1630µs (180°), ch1 = 1650-350 = **1300µs (90°)**。
+- **ch1 回中修正 (2026-12)**: 实测开机回中位置偏大 ("转多了") ⇒ 出厂 `trim_us` 先调 -175 再按实测定为 `-350`, 整条角度→脉宽曲线同步下移 350µs (90° 回中 1650→1300µs); `SERVO_CAL_VERSION` 升到 12, 旧 NVS 标定记录自动失效并按新默认生效。
+- **ch1 行程限位 (700~1900µs)**: 下限 **700µs = 最往下俯瞰**, 上限 **1900µs = 最往上仰望**; 按当前换算公式反算为标称角 38.58~141.43° (`limit_min_deg/limit_max_deg` 改为 float, 支持小数以精确对齐脉宽); `g 1 0` 会被钳到 700µs、`g 1 180` 会被钳到 1900µs。
 - **角度→脉宽**: `pulse = min_us + cmd/range_deg × (max_us - min_us) + trim_us`。
 - ch1 规格书标注 500~2500µs **与实际不符**, 以实测 600~2700µs 为准。
 - **行程限位**与标定**互相独立**: 只把命令角钳位在窗口内, 不改变角度↔脉宽换算; 调整范围应改限位, 不要改端点。
@@ -689,7 +698,7 @@ bool           servo_is_ready(void);
 | 层 | 功能 | 频率 | 说明 |
 |---|---|---|---|
 | **执行层** | 速度/加速度受限的梯形轨迹 (开环定位) | 100Hz | 把阶跃指令变平缓, 抑制大惯量载荷的冲击/过冲 |
-| **控制层** | 姿态闭环 PID (自稳/指向) | 100Hz | 用 MPU 反馈把云台锁在目标姿态 |
+| **控制层** | 姿态闭环 PID (自稳/指向) | 请求 100Hz, 实际**每个新反馈样本跑一拍** | 反馈源可选云台 MPU6050 (100Hz) 或惯导模块 `nav_fb` (姿态角 5Hz); 用 `gf <ch> +1/-1` 翻反馈方向 |
 
 ### 7.7.1 执行层 (运动规划)
 
@@ -714,17 +723,20 @@ servo_set_angle(ch, cmd)
 | fb_sign (ch0/ch1) | **+1 / −1** | 目标物理角增大时标称角该往哪边走 |
 | 输出速率上限 | 120°/s | `GIMBAL_STAB_MAX_RATE_DPS` |
 | 积分限幅 | ±10 (°·s) | `GIMBAL_INTEG_LIMIT` |
-| 反馈超时 | **200 ms** | `GIMBAL_FB_TIMEOUT_MS` (v5.11.2 新增, 见下) |
+| 反馈超时 | **600 ms** | `GIMBAL_FB_TIMEOUT_MS` (v5.11.2 新增; 2026-12 为适配惯导 5Hz 从 200ms 放宽到 600ms, 可容忍丢 2 帧) |
 
-- **fb_sign 实测依据**: ch1 标称角增大时 MPU 的 pitch **减小** → −1; ch0 标称角增大时融合 yaw **增大** → +1。
-- 开启闭环时目标默认锁定在**当前姿态**(不跳变), 积分清零。
+- **fb_sign 实测依据** (云台 MPU6050): ch1 标称角增大时 MPU 的 pitch **减小** → −1; ch0 标称角增大时融合 yaw **增大** → +1。
+- 开启闭环时目标默认锁定在**当前姿态**(不跳变), 积分清零; **必须已有有效姿态反馈** (`gimbal_fb_valid()`), 否则拒绝开启并打日志 (先确认 `hull` / `gs` 有实测值)。
+- **多速率反馈适配 (2026-12)**: `gimbal_task` 仍在 100Hz 轮询, 但闭环通道只在 `gimbal_feed_attitude()` 喂入**新样本**时跑一拍 PID (`s_meas_seq` 递增判定), 且 `dt` 取两次新样本之间的真实间隔 —— 云台 MPU6050 100Hz 时为 100Hz 行为; 若切到惯导 5Hz 备选源也不会拿同一测量重复积分 20 次。
+- **反馈源现状 (2026-12)**: **云台闭环反馈 = 云台 MPU6050** (`attitude_task` 100Hz, 严格对应云台姿态); **惯导 = 船体方位测定** (`NAV_ENABLE=1`, 仅 `hull`/`nav`/遥测显示, 不喂 gimbal 闭环)。备选 `nav_fb` 任务 (`NAV_GIMBAL_FB_ENABLE=1 && MPU6050_ENABLE=0`) 保留: 检测惯导 `0x53` 新帧后 `gimbal_feed_attitude(pitch, yaw)` → ch1 用 pitch, ch0 用 yaw; 当前关闭。
+- **闭环测试命令**: `gs` 看 MPU 闭环 meas → `ge <ch> 1` 开环 → `gt <ch> <目标物理角>` → `gp <ch> <kp> <ki> <kd>` 调参 → `gf <ch> +1|-1` 翻反馈方向 (方向错会立即冲向限位); 关闭 `ge <ch> 0`。`mon 1` 开启 20Hz 遥测流, 配合 `python tools/pid_monitor.py` 实时看曲线并点按钮调参。
 
 #### 无反馈保护 (v5.11.2 新增, 重要)
 
-> 闭环依赖 `gimbal_feed_attitude()` 持续喂入实测角 (100Hz)。若**云台 MPU6050 未就绪 / 陀螺零偏标定失败 / 读数中断**, 实测角会恒为 0 —— 那不是"真实水平"。
-> 若照跑 PID: 误差恒 0, 输出停在 0°, 被行程限位钳到**下限 (ch1 = 30°)** 把俯仰顶死 (且日志只显示"稳态", 看不出异常)。
+> 闭环依赖 `gimbal_feed_attitude()` 持续喂入实测角 (云台 MPU6050 为 100Hz; 惯导 `nav_fb` 为 5Hz, 每 200ms 一帧)。若**反馈源未就绪 / 标定失败 / 读数中断**, 实测角会恒为 0 —— 那不是"真实水平"。
+> 若照跑 PID: 误差恒 0, 输出停在 0°, 被行程限位钳到**下限 (ch1 = 38.58° / 700µs)** 把俯仰顶死 (且日志只显示"稳态", 看不出异常)。
 >
-> **保护行为**: 超过 `GIMBAL_FB_TIMEOUT_MS` (200ms) 没收到喂入 ⇒ **停用 PID, 该轴送回标定中位** (`servo_center()` = 中位脉宽 `(min_us+max_us)/2 + trim`, ch1 = 90°), 积分清零, 并打一条明确告警:
+> **保护行为**: 超过 `GIMBAL_FB_TIMEOUT_MS` (600ms) 没收到喂入 ⇒ **停用 PID, 该轴送回标定中位** (`servo_center()` = 中位脉宽 `(min_us+max_us)/2 + trim`, ch1 = 90° / 1300µs), 积分清零, 并打一条明确告警:
 > `ch1 无姿态反馈 (云台 MPU 未就绪 / 零偏标定失败 / 读数中断) => 停用闭环 PID, 回中位 90.0°`
 > (若 PCA9685 也未就绪, 则提示 `... => 停用闭环 PID (PCA9685 也未就绪, 无法回中位)`)
 > 反馈恢复后自动重新接管 (日志 `ch1 姿态反馈已恢复 => 重新启用闭环 PID`)。状态里 `gimbal_stab_state_t.nofb = true` 对外可见, 串口 `gs` 的 stab 列显示 **N/FB**, `[STAB]` 周期日志追加 `[无反馈: 已停 PID, 回中位]`。
@@ -782,7 +794,7 @@ esp_err_t gimbal_set_fb_sign / gimbal_get_fb_sign(uint8_t ch, float sign);
 | 命令 | 用法 | 说明 |
 |---|---|---|
 | `p` | `p <ch> <us>` | 直接输出脉宽 |
-| `g` | `g <ch> [deg]` | **按角度控制云台** (v6.1 新增): 走 `servo_set_angle()`, 按**标称角**下发, **受标定 + 软件行程限位约束** (ch1 出厂 30~150°, 越界会回显"被软件限位钳住"); **不带 `deg` = 只查询**当前角度/脉宽/可用窗口 (不动作)。想绕过限位测行程请用 `p` |
+| `g` | `g <ch> [deg]` | **按角度控制云台** (v6.1 新增): 走 `servo_set_angle()`, 按**标称角**下发, **受标定 + 软件行程限位约束** (ch1 出厂 38.58~141.43° = 700~1900µs, 越界会回显"被软件限位钳住"); **不带 `deg` = 只查询**当前角度/脉宽/可用窗口 (不动作)。想绕过限位测行程请用 `p` |
 | `n` | `n <ch> <dus>` | 在当前脉宽上微调 |
 | `z` | `z [ch]` | 回中 (不带参数=全部通道) |
 | `t` | `t <ch> <trim_us>` | 设置中位微调并回中 |
@@ -791,7 +803,9 @@ esp_err_t gimbal_set_fb_sign / gimbal_get_fb_sign(uint8_t ch, float sign);
 | `ge` | `ge <ch> <0\|1>` | 姿态闭环开关 |
 | `gt` | `gt <ch> <phys_deg>` | 闭环目标物理角 |
 | `gp` | `gp <ch> <kp> <ki> <kd>` | 闭环 PID 参数 |
-| `gs` | (无参) | 查看云台闭环状态 (stab 列: `ON` / `off` / **`N/FB` = 无姿态反馈, 已停 PID 并回中位**) |
+| `gs` | (无参) | 查看云台闭环状态 (stab 列: `ON` / `off` / **`N/FB` = 无姿态反馈, 已停 PID 并回中位**; 含 target/meas/err/cmd_out/fb/kp/ki/kd) |
+| `gf` | `gf <ch> [+1\|-1]` | 查看/设置闭环反馈方向 `fb_sign` (不带 sign=查询); 方向错时开环会冲向限位, 用它翻转 |
+| `mon` | `mon <0\|1>` | **PID 实时遥测流开关**: 1=开启 20Hz `$PID,...` CSV 输出 (MPU 姿态 / 惯导 hull / ch0+ch1 闭环状态与 PID 参数), 供 `tools/pid_monitor.py` 实时绘图; 0=关闭 |
 | `st` | (无参) | 查看 ch0/ch1 标定与当前脉宽 |
 | `ck` | `ck <ch>` | 把当前脉宽捕获为该通道中位 |
 | `sv` | (无参) | 保存标定到 NVS |
@@ -805,15 +819,15 @@ esp_err_t gimbal_set_fb_sign / gimbal_get_fb_sign(uint8_t ch, float sign);
 | `scan` | (无参) | **只扫 I2C1 (GPIO16/17)**, 列出所有应答地址并尽量识别型号 (当前线上是 PCA9685 `0x40` + 云台 MPU6050 `0x68`), 并提示 **惯导模块走 UART2、不在 I2C 上**。⚠️ **v6.0 去掉了原来的 `0\|1` 参数** (两端已是同一条总线) |
 | `hull` | `hull [0\|1]` | **惯导模块的姿态快照** (亚博 GPS+10 轴 IMU 一体, `0x53`/`0x51`/`0x52` 帧, 见 §7.10): 无参读一帧 (`rpy`/加速度/角速度/温度), 带 `0\|1` 开关 10Hz 日志 (**默认关**, `hull 1` 开 / `hull 0` 关)。⚠️ **v6.0 去掉了 `hull addr <0xXX>`** (该命令属已删除的 I2C 分支) |
 | `m` | `m <-100~100>` | **L298N 滚筒收放电机调速** (正=正转(收), 负=反转(放), 0=停; `\|值\|<60` 按 60 处理) —— 与裸数字等价 (`MOTOR_ENABLE=1` 时有效, 见 §4.1) |
-| `l` | `l <-100~100>` | **左路油门**: 正=左推进 ESC1 (IO41) 油门线给速度; ⚠️ **负值 = 反推, 当前已关闭** (`REV_ESC_ENABLE=0`, 按 0/停 处理并回显提示) |
+| `l` | `l <-100~100>` | **左路油门目标**: 正=推进目标 v%; 负=反推目标 \|v\|% (推进线 IO41 仍给 \|v\|% 油门, 方向档位 REV1(IO39) 切到 1790µs 完全负); 实际输出由 `esc_ramp_task` 渐变/换向 (换向先降到 0 再切档, 当前 `REV_ESC_ENABLE=1`) |
 | `r` | `r <-100~100>` | **右路油门**: 正=右推进 ESC2 (IO42); ⚠️ 负值同上按停处理 |
-| `cal` | `cal <l\|r\|bl\|br>` | 好盈电调行程标定**第1步** (最大油门) —— `l/r`=推进 IO41/42, `bl/br`=反推方向线 IO39/40 |
+| `cal` | `cal <l\|r\|bl\|br>` | 电调行程标定**第1步** (最大输出) —— `l/r`=推进 IO41/42, `bl/br`=反推刹车 IO39/40 |
 | `cal2` | (无参) | 行程标定**第2步**: 听到双短鸣后立刻输入 (降到最低油门完成标定) |
 | `pw` | `pw <l\|r\|bl\|br> <us>` | 直接输出指定脉宽 (500~2500µs), 用于**人工测端点** |
 | `net` | (无参) | **网络 / TCP 状态**: 端口 (8080 + 8081) / 网线链路(速率) / 本机 IP / 上位机连接 / 水下远端 已接入/未接入 (+收到字节) / 转发子帧累计 (远端未接入时附 `(远端未接入 ⇒ 丢弃, 不缓存)`) / 累计控制帧数 / 指令计时 (距上一条控制帧 ms; **未收到过控制帧时**显示"尚未收到控制帧, 收到后才启动 500 ms 失联保护") / 末尾两行提示 (上位机 = `tools\tcp_console.py` 连 8080; 水下指令靠 `flags bit1` 经 8081 转发) |
 | `help` | (无参) | 查看全部指令 |
 
-> ⚠️ **舵机还有一条网络控制路径 (v9.2)**: 上位机 `tools/tcp_console.py` 的「**云台手动**」面板用 **cmd=0x12** 下发 ch0/ch1 的标称角 (拖动即发, 需勾选「启用下发」) —— 效果与 `g <ch> <deg>` **完全等价** (同一条 `servo_set_angle()`, 同样受"标定 + 软件限位"约束; ch1 越界会被钳到 30~150°)。
+> ⚠️ **舵机还有一条网络控制路径 (v9.2)**: 上位机 `tools/tcp_console.py` 的「**云台手动**」面板用 **cmd=0x12** 下发 ch0/ch1 的标称角 (拖动即发, 需勾选「启用下发」) —— 效果与 `g <ch> <deg>` **完全等价** (同一条 `servo_set_angle()`, 同样受"标定 + 软件限位"约束; ch1 越界会被钳到 38.58~141.43° = 700~1900µs)。
 > 两条路谁后写谁生效 (互相覆盖), 所以调标定/测行程时建议先别勾「启用下发」。
 
 ---
@@ -822,7 +836,7 @@ esp_err_t gimbal_set_fb_sign / gimbal_get_fb_sign(uint8_t ch, float sign);
 
 > 🆕 **v6.0**: 新增 `components/nav` 组件, 驱动**亚博惯导模块** —— 硬件其实是**两块板** (GPS 板 + 10 轴 IMU 板), 官方"**融合**"后由**一条 UART** 输出, 上位机侧当作**一个**模块: 同一帧流里既有**姿态**(模块内部融合、含磁力计补偿)也有 **GPS**。
 > 它**取代**了本工程原先的两套驱动: 旧 `components/gps` (NMEA-0183 / UART1 2-1-3 / PPS) 与旧"亚博 10 轴 IMU" (`7E 23` 请求式 / UART2) —— **两者均已删除** (见 §7.8 / §7.5 / §10)。
-> 总开关: `main.c` 的 `#define NAV_ENABLE` (**当前 `1` = 已启用** —— 装 UART2、按需配置模块输出、收数据; 见 §0 / §11)。
+> 总开关: `main.c` 的 `#define NAV_ENABLE` (**当前 `1` = 暂时开启** —— 装 UART2、按需配置模块输出、收数据, 用于**船体方位测定/显示**; 云台 PID 闭环反馈由云台 MPU6050 提供, `NAV_GIMBAL_FB_ENABLE = 0` 不创建 `nav_fb`; 置 `0` 关停)。
 >
 > 📚 **依据资料 (仓库内)**: [`10轴IMU模块通讯协议.pdf`](10轴IMU模块通讯协议.pdf) (寄存器表 + 帧格式, 权威)
 > 与 `STM32-串口应用例程(IMU)/` (维特官方 SDK `wit_c_sdk.c/h` + `REG.h` + STM32 例程 `Main.c`, 波特率扫描/寄存器读写流程的依据)。
@@ -1242,12 +1256,21 @@ while (1) {
 .\idf.ps1 -p COM3 monitor          # 只监视
 ```
 
+### VS Code / Trae 编辑器环境
+
+- `.vscode/settings.json`: `idf.currentSetup` = 本机 ESP-IDF v5.5.4 路径, `idf.customExtraVars.IDF_TOOLS_PATH` = 本机工具根目录 (本机 `C:/Espressif`); 换机器后按该机实际路径修改.
+- 默认构建任务 (`Ctrl+Shift+B`): `.vscode/tasks.json` 调用 `idf.ps1 build` (已替换失效的单文件 gcc 任务).
+- IntelliSense: `.vscode/c_cpp_properties.json` 与 `.clangd` 读取 `build/compile_commands.json` (先成功 build 一次生成), `intelliSenseMode` 为 `gcc-x86`.
+- `.devcontainer/Dockerfile` 镜像 tag 固定为 `v5.5.4`, 与工程 IDF 版本一致.
+
 ### 手动 (与上面等价)
 
 ```powershell
 . $env:IDF_PATH\export.ps1
 idf.py build
 ```
+
+> ⚠️ 若系统环境变量 `IDF_PATH` 指向其他版本 (如 v6.0), 上述手动方式会加载错误版本; 请改用 `idf.ps1` (优先选 v5.5), 或先手动把 `$env:IDF_PATH` 指向 v5.5.4 的 `esp-idf` 目录.
 
 > 环境: ESP-IDF **v5.5.4**。烧录与日志走 **板载原生 USB (USB-Serial/JTAG)** —— 插板子**原生 USB** 那个 Type-C 口, 115200 8N1
 > (`sdkconfig.defaults`: `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` + `CONFIG_ESP_CONSOLE_SECONDARY_NONE=y`; UART0 已不再输出日志)。
@@ -1259,7 +1282,7 @@ idf.py build
 |---|---|---|
 | 板载 Flash | **16 MB** (W25Q128FS) | `sdkconfig.defaults`: `CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y` / `"16MB"` |
 | 分区表 | `SINGLE_APP` (默认 `partitions_singleapp.csv`) | app 分区固定 **1 MB** |
-| 当前 app 占用 | ≈ `0x51890` (~333 KB) | 剩余约 68% (**v5.11.1 编译结果**; v5.11.2 启用 W5500 后会略增, 待重编后更新) |
+| 当前 app 占用 | ≈ `0x4c4e0` (~305 KB) | 剩余约 70% (最近一次 build 结果) |
 
 > ⚠️ **`sdkconfig.defaults` 只对 sdkconfig 中不存在的项生效**。若 `sdkconfig` 已生成旧值 (如 `CONFIG_ESPTOOLPY_FLASHSIZE_2MB`), 改 defaults **不会覆盖** —— 必须**删除 `sdkconfig` / `sdkconfig.old` 后重新 configure/build**, 16MB 才生效 (`flasher_args.json` 的 `--flash_size` 随之变成 `16MB`)。
 >
@@ -1267,7 +1290,7 @@ idf.py build
 >
 > ⚠️ 若 `.\idf.ps1 build` 报 `No module named 'click'`, 说明 PATH 上的 `python` 不是 IDF 的 venv。应使用 `<IDF_TOOLS_PATH>\tools\python\<版本>\venv\Scripts\python.exe` 直接运行 `idf.py` (或把该 `Scripts` 目录置于 PATH 最前)。
 
-预期启动输出 (当前模式: `W5500_ENABLE=1` / `MOTOR_ENABLE=1` / `NAV_ENABLE=1` / `SERVO_ENABLE=1`;**临时关停: `MPU6050_ENABLE=0` (云台 MPU 废弃) + `REV_ESC_ENABLE=0` (反推关闭)**; 且 `TEST_MODE = 0` = 云台**开环** (不自动动作、不跑闭环), 参考):
+预期启动输出 (**历史参考: v9.4 完整功能模式** `W5500_ENABLE=1` / `MOTOR_ENABLE=1` / `NAV_ENABLE=1` / `SERVO_ENABLE=1`, 当时的临时关停 `MPU6050_ENABLE=0` + `REV_ESC_ENABLE=0`; 当前调试模式开关状态见 §0, 启动输出以实际串口为准):
 ```
 === [当前模式] W5500 + TCP Server 8080(上位机) + 水面电调(推进IO41/42, 反推已关闭) + L298N滚筒(IO38/48/47) + 串口控制台 (已关停: 云台MPU) ===
 start_components 开始执行

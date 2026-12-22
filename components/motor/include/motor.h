@@ -93,8 +93,10 @@ esp_err_t motor_init(const motor_config_t *cfg);
  *
  * @param id       电机 ID (MOTOR_ESC_1 / MOTOR_ESC_2 / MOTOR_THRUST_REV_1 / MOTOR_THRUST_REV_2)
  * @param throttle 油门百分比 0 (最低/停) ~ 100 (最高)。
- *                 **SkyWalker V2 为单向电调, 不接受负油门** (负值按 0 处理;
- *                 该电调的反推由独立黄线"反推刹车"通道实现, 不靠油门反向)。
+ *                 **推进通道** (ESC_1/ESC_2): 0%=1100µs 停, 1%~100%=1141~1940µs;
+ *                 负油门按 0 处理。
+ *                 **反推/方向通道** (THRUST_REV_1/2): 只有两档:
+ *                 0%=1340µs (完全正), >0%=1790µs (完全负); 不算油门。
  */
 esp_err_t motor_set_esc_throttle(motor_id_t id, float throttle);
 

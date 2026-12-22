@@ -36,7 +36,7 @@ static const char *TAG = "servo";
 #define SERVO_NVS_KEY       "cal"
 
 /* 标定数据版本: 出厂默认值/结构有变更时必须 +1, 使旧 NVS 记录失效并按新默认重写 */
-#define SERVO_CAL_VERSION   9
+#define SERVO_CAL_VERSION   12
 
 typedef struct {
     uint8_t     version;
@@ -54,6 +54,8 @@ typedef struct {
  *          * 低端端点: 实测 600µs 以下舵机不动
  *          * 高端端点: 实测 2700µs 为机械最大
  *          * 中点 1650µs = 实测正向上 = 90°
+ *        - 实际装配后回中位置偏大 (转多了), 2026-12 trim_us 先调 -175、再按实测调到 -350:
+ *          90° 回中脉宽 = 1650 - 350 = 1300µs (整条角度→脉宽曲线同步下移 350µs)
  *        - 规格书标注 500~2500µs 与实际不符, 以实测为准
  *
  * 物理行程 phys_range_deg 由 MPU 实测得到 (见"两套角度刻度"说明):
@@ -63,13 +65,14 @@ typedef struct {
  * 行程限位 (limit_min_deg/limit_max_deg) 是"允许运行的角度窗口"(标称角域),
  * 与标定端点互相独立, 不改变角度↔脉宽换算; 只把命令角钳位在窗口内, 避免长期
  * 顶在机械硬限位上堵转发热。
- *   ch1: 限 30~150° (两端各留 30° 余量), 对应脉宽 950~2350µs
+ *   ch1: 限 38.58~141.43° (标称角, 支持小数): 按 600~2700µs + trim_us=-350 换算,
+ *        下限 700µs = 最往下俯瞰, 上限 1900µs = 最往上仰望
  */
 static const servo_cal_t s_cal_factory[SERVO_CHANNEL_COUNT] = {
     [0] = { .min_us =  530, .max_us = 2730, .trim_us =   0, .range_deg = 360,
-            .phys_range_deg = 365, .limit_min_deg = 0, .limit_max_deg = 0 },  /* 不限 */
-    [1] = { .min_us =  600, .max_us = 2700, .trim_us =   0, .range_deg = 180,
-            .phys_range_deg = 192, .limit_min_deg = 30, .limit_max_deg = 150 },
+            .phys_range_deg = 365, .limit_min_deg = 0.0f, .limit_max_deg = 0.0f },  /* 不限 */
+    [1] = { .min_us =  600, .max_us = 2700, .trim_us = -350, .range_deg = 180,
+            .phys_range_deg = 192, .limit_min_deg = 38.58f, .limit_max_deg = 141.43f }, /* 700~1900µs */
 };
 
 static bool           s_initialized = false;
@@ -104,9 +107,9 @@ static float cal_phys_ratio(const servo_cal_t *cal)
 /* 把命令角钳位到该通道的行程限位内 */
 static float cal_clamp_deg(const servo_cal_t *cal, float deg)
 {
-    float lo = (cal->limit_min_deg == 0) ? 0.0f : (float)cal->limit_min_deg;
-    float hi = (cal->limit_max_deg == 0) ? (float)cal->range_deg
-                                         : (float)cal->limit_max_deg;
+    float lo = (cal->limit_min_deg <= 0.0f) ? 0.0f : cal->limit_min_deg;
+    float hi = (cal->limit_max_deg <= 0.0f) ? (float)cal->range_deg
+                                            : cal->limit_max_deg;
     if (hi > (float)cal->range_deg) hi = (float)cal->range_deg;
     if (lo > hi) lo = hi;
     if (deg < lo) return lo;
@@ -384,8 +387,8 @@ servo_cal_t servo_get_default_cal(void)
         .trim_us = 0,
         .range_deg = 180,
         .phys_range_deg = 0,
-        .limit_min_deg = 0,
-        .limit_max_deg = 0,
+        .limit_min_deg = 0.0f,
+        .limit_max_deg = 0.0f,
     };
     return cal;
 }
@@ -465,9 +468,9 @@ esp_err_t servo_get_limit(uint8_t channel, float *min_deg, float *max_deg)
     if (channel >= SERVO_CHANNEL_COUNT) return ESP_ERR_INVALID_ARG;
 
     const servo_cal_t *cal = &s_cal[channel];
-    float lo = (cal->limit_min_deg == 0) ? 0.0f : (float)cal->limit_min_deg;
-    float hi = (cal->limit_max_deg == 0) ? (float)cal->range_deg
-                                         : (float)cal->limit_max_deg;
+    float lo = (cal->limit_min_deg <= 0.0f) ? 0.0f : cal->limit_min_deg;
+    float hi = (cal->limit_max_deg <= 0.0f) ? (float)cal->range_deg
+                                            : cal->limit_max_deg;
     if (hi > (float)cal->range_deg) hi = (float)cal->range_deg;
     if (lo > hi) lo = hi;
     *min_deg = lo;

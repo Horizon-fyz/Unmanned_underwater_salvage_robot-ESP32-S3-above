@@ -157,6 +157,7 @@ static void nav_handle_frame(uint8_t type, const uint8_t *d)
         portENTER_CRITICAL(&s_mux);
         s_imu.roll = roll; s_imu.pitch = pitch; s_imu.yaw = yaw;
         s_imu.timestamp_us = (uint64_t)now;
+        s_imu.angle_us = (uint64_t)now;
         s_imu.valid = true;
         s_stats.cnt_angle++;
         portEXIT_CRITICAL(&s_mux);

@@ -2,16 +2,17 @@
  * @file main.c
  * @brief ESP32-S3 W5500 AUV 网络控制器 (主控制节点, TCP Server)
  *
- * [当前模式 - 启用: W5500 以太网 + **TCP Server 8080 (上位机内网操控) / 8081 (水下远端转发)**
- *   + 水面 4 路电调 (推进 ESC1=IO41 左 / ESC2=IO42 右, 反推 REV1=IO39 左 / REV2=IO40 右;
- *     ⚠️ 反推**暂时关闭** `REV_ESC_ENABLE=0`: 负油门按停处理, 方向线只保持在正向半区,
- *     控制台 `l <v>` / `r <v>` / 裸数字) + L298N 滚筒收放电机 (ENA=38 / IN1=48 / IN2=47)
- *   + 云台舵机 (PCA9685 ch0/ch1): **控制台 `p`/`g`/`n`/`z` 与上位机拖动条 (cmd=0x12) 双路手动**
- *   + GPS 状态回传 (惯导 GPS → 上位机, type=0x04/0x05, 2Hz, v9.1) + 串口控制台;
- *  总开关现状: `W5500/MOTOR/NAV/SERVO = 1`, `REV_ESC_ENABLE = 0` (反推暂时关闭),
- *             `MPU6050_ENABLE = 0` (**云台 MPU 暂时废弃**: 不初始化/不自检, 姿态解算不启动,
- *             上位机「主控 MPU」回传自动停发); `TEST_MODE = 0` = 云台纯开环 (不自动动作)。
- *  v9.3 起 8081 已启用: 水下远端 (ESP32-S3-below) 主动连上来, 上位机指令经本机转发。]
+ * [当前模式 - **电机 PWM 测试 (推进 + 反推刹车)**]:
+ *  启用 `MOTOR_ENABLE = 1` + `REV_ESC_ENABLE = 1`:
+ *       ESC1=IO41 (左推进) / ESC2=IO42 (右推进): **油门线** 0%=1100µs 停, 1~100%=1141~1940µs (正/反推速度都由它决定);
+ *       REV1=IO39 (左反推) / REV2=IO40 (右反推): **方向档位线只有两档**: 1340µs=完全正, 1790µs=完全负 (不算油门);
+ *       输出渐变状态机 (`esc_ramp_task` 50Hz): 同向按斜率渐变; 换向时先把油门渐缓降到 0, 再切 1340↔1790,
+ *       零油门保持后按斜率升到目标油门;
+ *       L298N 滚筒 IO38/47/48 不初始化 (`MOTOR_L298N_ENABLE=0`); 帧率 50Hz;
+ *  关停 `SERVO_ENABLE=0` (PCA9685/舵机/云台规划), `MPU6050_ENABLE=0` (云台 MPU 不初始化),
+ *       `NAV_ENABLE=0` (惯导 UART2 不装), `W5500_ENABLE=0` (不初始化以太网/TCP Server);
+ *  控制台: `l/r <-100~100>` (正=推进, 负=反推刹车力度) 或裸数字; `pw`/`sweep` 可标定;
+ *  串口控制台走板载原生 USB (USB-Serial/JTAG) 115200。]
  *
  * 角色: 主控制节点 (核心控制 + 数据处理 + 指令分发)
  * 硬件: W5500 + 4 ESC (2 推进 + 2 反推) + 1 L298N (滚筒收放) + 惯导模块 (GPS+10 轴 IMU)
@@ -50,6 +51,8 @@
  *   - nav_task           优先级 4, 栈 3072, 惯导模块 UART 接收/解析 (nav 组件内部创建)
  *   - nav_gps_log        优先级 4, 栈 4096, 1Hz 惯导 GPS 日志 (NAV_ENABLE=1 时创建, 默认静默)
  *   - nav_att_log        优先级 4, 栈 4096, 10Hz 惯导姿态日志 (NAV_ENABLE=1 时创建, 默认静默)
+ *   - nav_fb             优先级 4, 栈 3072, 惯导 0x53 姿态角 → gimbal_feed_attitude PID 闭环反馈
+ *                        (NAV_ENABLE=1 且 NAV_GIMBAL_FB_ENABLE=1 时创建)
  *   - attitude           优先级 5, 栈 4096, 100Hz Madgwick 姿态解算 (MPU6050_ENABLE=1 时才启动)
  *   - ch0_test/ch1_test  优先级 4, 栈 3072, 舵机扫描测试 (SERVO_ENABLE=0 时启动即自退出)
  *   - stab_test          优先级 4, 栈 4096, 云台闭环自稳 (TEST_MODE==4; SERVO_ENABLE=0 时启动即自退出)
@@ -285,6 +288,9 @@ static volatile bool s_gps_log_enabled = false;
 /* 惯导姿态 10Hz 日志开关 (默认关, 用 hull 1 开启; 不带参数读一帧) */
 static volatile bool s_hull_log_enabled = false;
 
+/* PID 实时遥测流开关 (默认关, 控制台 mon 1 开启): 20Hz 输出 "$PID,..." CSV 行 */
+static volatile bool s_telemetry_enabled = false;
+
 /* 姿态任务输出的最新欧拉角 (°)
  * 供其它任务读取, 这样它们不必自己再读 I2C —— imu 组件没有互斥保护,
  * 多任务并发调 imu_read 会有数据竞争风险. */
@@ -332,12 +338,12 @@ static volatile bool s_ch1_test_enabled = false;
 #define CH0_ALT_DWELL_MS    2000    /* 每点停留时间 (ms) */
 
 /* ch1 扫描参数 */
-#define CH1_SWEEP_MIN_DEG   30.0f   /* 扫描起点角度 (°): 与软件行程限位一致, 不碰机械端点 */
-#define CH1_SWEEP_MAX_DEG   150.0f  /* 扫描终点角度 (°) */
+#define CH1_SWEEP_MIN_DEG   40.0f   /* 扫描起点角度 (°): 位于 700µs 限位内侧 */
+#define CH1_SWEEP_MAX_DEG   140.0f  /* 扫描终点角度 (°): 位于 1900µs 限位内侧 */
 #define CH1_SWEEP_STEP_DEG  10.0f   /* 每档步进 (°) */
 #define CH1_SWEEP_DWELL_MS  700     /* 每档停留时间 (ms) */
 
-/* ch1 开机默认角度 = 回中(中位) 90° (按 ch1 标定 600~2700µs: 0°=600, 90°=1650, 180°=2700µs) */
+/* ch1 开机默认角度 = 回中(中位) 90° (ch1 标定 600~2700µs + trim_us=-350: 90° 回中=1300µs) */
 #define CH1_HOME_DEG        90.0f
 
 /* 【实测记录】ch1 机械安装方向:
@@ -403,7 +409,7 @@ static volatile bool s_ch1_test_enabled = false;
  */
 #define TEST_MODE           0
 
-/* [总开关] PCA9685 舵机 (云台) —— 当前启用
+/* [总开关] PCA9685 舵机 (云台) —— 当前关闭
  *   0 = 关停: 不探测/不驱动 PCA9685, 云台运动规划与闭环自稳测试都不启用。
  *             ⚠️ 是否仍调 servo_init() 只看"还有没有别的 I2C1 使用者":
  *                云台 MPU6050 与 PCA9685 共线, 且只是**借用**总线 ⇒ MPU6050_ENABLE=1 时仍需它装;
@@ -411,22 +417,21 @@ static volatile bool s_ch1_test_enabled = false;
  *                两者都为 0 时跳过 servo_init(), 连总线都不装。
  *   1 = 启用 (当前): 恢复正常 (舵机/闭环/TEST_MODE 全生效)。
  */
-#define SERVO_ENABLE        1
+#define SERVO_ENABLE        0
 
-/* [总开关] 云台 MPU6050 + 姿态解算 (attitude_task) —— **当前暂时关停**
+/* [总开关] 云台 MPU6050 + 姿态解算 (attitude_task) —— **当前启用 (云台闭环反馈源)**
  *   ⚠️ MPU6050 与 PCA9685 **共用 I2C1** (**v8.0 起 SDA=16 / SCL=17**), 不再是 I2C0 (原 16/18);
  *      所以它的初始化在 servo_init() 之后 (见 start_components 的 4c)。
- *   0 = 关停 (当前): **不初始化、不做地址自检、也不读有效性** —— 不会出现"引脚自检/0x68 无应答/
- *       未找到 MPU6050"这类 ERROR; `attitude_task`(100Hz 姿态解算) 不创建, 因此
- *       ① 上位机「主控 MPU」面板恒为 `--` (回传自动停发, 无数据源);
- *       ② 云台闭环 (`ge`/`gt`/`gp`) 失去反馈源, 只能当空操作 (要闭环请先把本开关置 1)。
+ *   0 = 关停: **不初始化、不做地址自检、也不读有效性**; `attitude_task`(100Hz) 不创建;
  *       惯导模块 (nav, UART2) 完全不受影响。
- *   1 = 启用: 恢复云台姿态/闭环反馈 (原行为)。
- *   📌 当前云台的定位是"**上位机/控制台手动摆位**"(见 cmd=0x12 与 §7.9), 不依赖 MPU。
+ *   1 = 启用 (当前): 初始化云台 MPU6050 + `attitude_task` 100Hz Madgwick 解算 (开机做陀螺
+ *       零偏标定约 4s), 解算结果通过 `gimbal_feed_attitude(pitch, yaw)` 作为**云台闭环反馈**
+ *       (与云台是同一刚体, 严格对应云台姿态); 上位机「主控 MPU」回传亦有数据源。
+ *   📌 MPU6050 与惯导模块分工: MPU6050 = 云台自身精确姿态 (PID 反馈); 惯导 = 船体方位测定 (显示/前馈)。
  */
 #define MPU6050_ENABLE      0
 
-/* [总开关] 惯导模块 (亚博 GPS + 10 轴 IMU 惯导组合, WIT 0x55 协议) —— 当前启用
+/* [总开关] 惯导模块 (亚博 GPS + 10 轴 IMU 惯导组合, WIT 0x55 协议) —— **当前暂时开启 (PID 闭环测试)**
  *   说明: 硬件其实是**两块板** (GPS 板 + 10 轴 IMU 板), 官方"融合"后由**一条 UART** 输出,
  *         上位机侧当作**一个**模块用 —— 同一帧流里既有姿态也有 GPS。
  *   接口: UART2, ESP32 RX=IO1 <- 模块 TX / ESP32 TX=IO2 -> 模块 RX, 9600 8N1
@@ -437,12 +442,21 @@ static volatile bool s_ch1_test_enabled = false;
  *   注: 该模块**取代**了旧的"亚博 10 轴 IMU"(`7E 23` 请求式)与旧 GPS (NMEA/UART1),
  *       那两套代码在本工程里已删除。
  */
-#define NAV_ENABLE          1
+#define NAV_ENABLE          0
 
-/* [总开关] 电机 —— 水上 4 路电调 (2 推进 + 2 反推) + L298N 滚筒收放
- *   1 = 初始化全部 5 个通道:
- *         推进 ESC1/ESC2 -> IO41(左) / IO42(右)   帧率 50Hz, 单向 SkyWalker V2
- *         反推 REV1/REV2 -> IO39(左) / IO40(右)   同上
+/* [临时测试] 惯导姿态 → 云台 PID 闭环反馈 (NAV_ENABLE=1 时生效)
+ *   0 = **当前关闭**: 云台闭环反馈使用云台 MPU6050 (`attitude_task`, 严格对应云台姿态, 100Hz);
+ *       惯导模块仅作为船体方位测定 (hull/nav 显示与遥测), 不喂 gimbal 闭环。
+ *   1 = 备选: 创建 `nav_fb` 任务把惯导 0x53 姿态 (5Hz, ch1←pitch, ch0←yaw) 喂给 gimbal 闭环。
+ *       ⚠️ 与 MPU6050 反馈源互斥: 用惯导反馈时必须先设 `MPU6050_ENABLE=0`。
+ *   控制台闭环测试流程: 确认 gs 有实测值 → gp 调参 → ge <ch> 1 开环 → gt <ch> <目标>;
+ *       方向不对时用 gf <ch> +1|-1 翻转反馈方向。 */
+#define NAV_GIMBAL_FB_ENABLE 0
+
+/* [总开关] 电机 —— 水上 4 路电调 (2 推进 + 2 反推刹车) + L298N 滚筒收放 —— **当前启用 4 路电调, L298N 关闭**
+ *   1 = 初始化电机 (L298N 由 MOTOR_L298N_ENABLE 控制):
+ *         推进 ESC1/ESC2 -> IO41(左) / IO42(右)   帧率 50Hz, 0%=1100µs, 1~100%=1141~1940µs
+ *         反推 REV1/REV2 -> IO39(左) / IO40(右)   刹车力度映射: 0%=1340µs, 1~100%=1340~1790µs
  *         L298N          -> ENA=IO38 (5kHz PWM 调速) / IN1=IO48 / IN2=IO47 (方向)
  *   0 = 完全不初始化电机 —— ⚠️ 注意: 这会让 GPIO38/47/48 变回输入(悬空),
  *       拔掉 ENA 跳线帽时 L298N 的输入悬空可能误动作, 所以**保持 1 更安全**
@@ -454,17 +468,19 @@ static volatile bool s_ch1_test_enabled = false;
  */
 #define MOTOR_ENABLE        1
 
-/* [总开关] 反推 (电调"反推刹车"的方向线: REV1=IO39 左 / REV2=IO40 右)
- *   0 = **暂时关闭** (当前): 控制台 / TCP 送来的**负油门一律按 0 (停) 处理** ⇒ 船不能倒退,
- *       转向只能靠"两侧推力差"(不能靠一侧反转做原地转向)。
- *       两路方向线**仍然初始化并保持在 0% (1100µs = 正向半区)** —— 这是 SkyWalker V2
- *       说明书要求的上电状态, 让它悬空反而有被干扰进"反转半区"的风险; 只是不再往反转半区打。
- *   1 = 恢复反推: 负油门 = 方向线 100% (反转半区) + 油门线给速度, 见 esc_apply_side()。
- * ⚠️ 恢复反推还需要电调参数"刹车类型"设为**反推刹车** (出厂默认"无刹车" ⇒ 方向线无效),
- *    这一步就是"反转需要额外开启"的东西, 暂时不做。 */
-#define REV_ESC_ENABLE      0
+/* [临时测试] 1 = 初始化 L298N 滚筒 (IO38/47/48); 0 = 不初始化 L298N (配置项置 -1)。
+ *   当前只测试 4 路电调 (推进 IO41/42 + 反推刹车 IO39/40), L298N 关闭。 */
+#define MOTOR_L298N_ENABLE  0
 
-/* [总开关] W5500 以太网 + TCP Server (8080 上位机 / 8081 水下远端)
+/* [总开关] 反推/刹车 (REV1=IO39 左 / REV2=IO40 右) —— **当前启用**
+ *   1 = 启用 (当前): 两路反推通道只输出**刹车力度**: 0%=1340µs(无刹车), 1~100%=1340~1790µs;
+ *       1340µs=完全正, 1790µs=完全负; 控制台/TCP 负油门 |v|%: 推进线(IO41/IO42)照常给 |v|% 油门
+ *       (速度由推进线决定), 刹车线(IO39/IO40)按 |v|% 从完全正(1340) 向完全负(1790) 输出刹车力度。
+ *   0 = 关闭: 负油门按 0 (停) 处理; 反推通道不参与反推 (若初始化仍保持 1340µs 无刹车)。
+ * ⚠️ 前提: 电调参数"刹车类型"需设为**反推刹车** (或对应刹车模式)。 */
+#define REV_ESC_ENABLE      1
+
+/* [总开关] W5500 以太网 + TCP Server (8080 上位机 / 8081 水下远端) —— **当前暂时关停**
  *   0 = 关停: 不初始化 W5500, 不等 link up, 也不创建 tcp_server_task。
  *   1 = 启用 (当前): 初始化 + 配静态 IP 192.168.29.10/24 (网关 .1), link up 后串口打印
  *             IP/掩码/网关; 网线未插则等 30s 超时后继续启动。
@@ -472,7 +488,7 @@ static volatile bool s_ch1_test_enabled = false;
  *             (带 500ms 失联保护 TCP_LINK_TIMEOUT_MS), 同时监听 8081 供水下远端接入,
  *             把上位机帧按 flags.bit1 转成 8B 子帧发下去、把远端的 16B 状态帧透传上来。
  */
-#define W5500_ENABLE        1
+#define W5500_ENABLE        0
 
 /* 闭环自稳测试参数 */
 #define STAB_TARGET_DEG     0.0f    /* 俯仰闭环目标物理角: 0 = 保持水平 */
@@ -649,7 +665,104 @@ static void nav_att_log_task(void *pvParameters)
                  d.roll, d.pitch, d.yaw, d.ax, d.ay, d.az, d.gx, d.gy, d.gz, d.temperature);
     }
 }
+
+#if NAV_GIMBAL_FB_ENABLE && !MPU6050_ENABLE
+/* 惯导姿态 → 云台 PID 闭环反馈桥接任务。
+ * 只在新 0x53 姿态角帧到达时喂一次 (不重复喂旧样本), 让 gimbal 按 5Hz 反馈只跑 5Hz PID;
+ * 模块无数据/断线时不喂, gimbal 的 600ms 无反馈保护会自动停 PID 并回中位。 */
+static void nav_gimbal_fb_task(void *pvParameters)
+{
+    (void)pvParameters;
+    uint64_t last_angle_us = 0;
+    while (1) {
+        nav_imu_t d;
+        if (nav_read_imu(&d) == ESP_OK && d.valid &&
+            d.angle_us != 0 && d.angle_us != last_angle_us) {
+            last_angle_us = d.angle_us;
+            gimbal_feed_attitude(d.pitch, d.yaw);
+        }
+        /* ⚠️ 不能用 pdMS_TO_TICKS(5): 本工程 CONFIG_FREERTOS_HZ=100 (1 tick=10ms),
+         *    5ms 会被截成 0 ⇒ vTaskDelay(0) 只让出同/高优先级任务, 会以优先级 4
+         *    死循环饿死 IDLE0 并触发 Task WDT。10ms (1 tick) 足够覆盖 5Hz 姿态帧。 */
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+#endif
 #endif /* NAV_ENABLE */
+
+/* ========== PID 实时遥测流 (20Hz CSV, 供 tools/pid_monitor.py 绘图) ==========
+ * 控制台 `mon 1` 开启 / `mon 0` 关闭。每 50ms 输出一行:
+ *   $PID,t_ms,mpu_pitch,mpu_yaw,mpu_roll,att_count,nav_ok,
+ *        hull_roll,hull_pitch,hull_yaw,
+ *        ch1_en,ch1_nofb,ch1_tgt,ch1_meas,ch1_err,ch1_cmd,ch1_us,ch1_kp,ch1_ki,ch1_kd,ch1_fb,
+ *        ch0_en,ch0_nofb,ch0_tgt,ch0_meas,ch0_err,ch0_cmd,ch0_us,ch0_kp,ch0_ki,ch0_kd,ch0_fb
+ * 说明: MPU6050=云台精确姿态(PID 反馈), 惯导(hull)=船体方位; 只读取已有快照, 不碰 I2C/UART。 */
+static void telemetry_task(void *pvParameters)
+{
+    (void)pvParameters;
+    while (1) {
+        if (!s_telemetry_enabled) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        uint32_t t_ms = (uint32_t)(esp_timer_get_time() / 1000);
+
+        bool  nav_ok = false;
+        float hull_roll = 0.0f, hull_pitch = 0.0f, hull_yaw = 0.0f;
+#if NAV_ENABLE
+        nav_imu_t im;
+        if (nav_read_imu(&im) == ESP_OK) {
+            nav_ok = true;
+            hull_roll  = im.roll;
+            hull_pitch = im.pitch;
+            hull_yaw   = im.yaw;
+        }
+#endif
+
+        gimbal_stab_state_t st1, st0;
+        gimbal_pid_t        pid1, pid0;
+        float               fb1 = 0.0f, fb0 = 0.0f;
+        uint16_t            us1 = 0, us0 = 0;
+        gimbal_get_stab_state(1, &st1);
+        gimbal_get_pid(1, &pid1);
+        gimbal_get_fb_sign(1, &fb1);
+        servo_get_pulse_us(1, &us1);
+        gimbal_get_stab_state(0, &st0);
+        gimbal_get_pid(0, &pid0);
+        gimbal_get_fb_sign(0, &fb0);
+        servo_get_pulse_us(0, &us0);
+
+        printf("$PID,%lu,%.2f,%.2f,%.2f,%lu,%u,%.2f,%.2f,%.2f,"
+               "%d,%d,%.2f,%.2f,%.2f,%.2f,%u,%.3f,%.3f,%.3f,%+.0f,"
+               "%d,%d,%.2f,%.2f,%.2f,%.2f,%u,%.3f,%.3f,%.3f,%+.0f\r\n",
+               (unsigned long)t_ms,
+               (double)s_att_pitch_deg, (double)s_att_yaw_deg, (double)s_att_roll_deg,
+               (unsigned long)s_att_count, (unsigned)nav_ok,
+               (double)hull_roll, (double)hull_pitch, (double)hull_yaw,
+               st1.enabled ? 1 : 0, st1.nofb ? 1 : 0,
+               (double)st1.target_phys, (double)st1.meas_phys, (double)st1.err,
+               (double)st1.cmd_deg, (unsigned)us1,
+               (double)pid1.kp, (double)pid1.ki, (double)pid1.kd, (double)fb1,
+               st0.enabled ? 1 : 0, st0.nofb ? 1 : 0,
+               (double)st0.target_phys, (double)st0.meas_phys, (double)st0.err,
+               (double)st0.cmd_deg, (unsigned)us0,
+               (double)pid0.kp, (double)pid0.ki, (double)pid0.kd, (double)fb0);
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(50));      /* 20Hz (5 ticks @ 100Hz) */
+    }
+}
+
+/** mon <0|1> : PID 实时遥测流开关 */
+static int cmd_monitor(int argc, char **argv)
+{
+    if (argc != 2 || (argv[1][0] != '0' && argv[1][0] != '1') || argv[1][1] != '\0') {
+        printf("用法: mon <0|1>   (1=开启 20Hz $PID CSV 遥测流, 供 tools/pid_monitor.py)\n");
+        return 1;
+    }
+    s_telemetry_enabled = (argv[1][0] == '1');
+    printf("PID 遥测流: %s (20Hz)\n", s_telemetry_enabled ? "开" : "关");
+    return 0;
+}
 
 /* ========== [临时测试] 串口标定控制台 (esp_console) ========== */
 
@@ -668,10 +781,10 @@ static void cal_print_status(void)
         servo_get_limit(ch, &lo, &hi);
         servo_get_angle(ch, &cmd);
         int center = ((int)cal.min_us + (int)cal.max_us) / 2 + cal.trim_us;
-        printf("%2u  %6u  %6u  %4d  %7u  %8u  %3.0f-%-3.0f  %6d  %6u  %8.1f\n",
+        printf("%2u  %6u  %6u  %4d  %7u  %8u  %5.2f-%-5.2f  %6d  %6u  %8.1f\n",
                (unsigned)ch, cal.min_us, cal.max_us, cal.trim_us,
                cal.range_deg, cal.phys_range_deg,
-               lo, hi, center, cur, servo_cmd_to_phys_deg(ch, cmd));
+               (double)lo, (double)hi, center, cur, servo_cmd_to_phys_deg(ch, cmd));
     }
 }
 
@@ -679,7 +792,7 @@ static void cal_print_status(void)
 static int cmd_set_limit(int argc, char **argv)
 {
     if (argc != 4) {
-        printf("用法: sl <ch> <min_deg> <max_deg>   例: sl 1 30 150\n");
+        printf("用法: sl <ch> <min_deg> <max_deg>   例: sl 1 38.58 141.43 (对应 700~1900us)\n");
         return 1;
     }
     int ch = atoi(argv[1]);
@@ -689,15 +802,15 @@ static int cmd_set_limit(int argc, char **argv)
     }
     servo_cal_t cal;
     servo_get_cal((uint8_t)ch, &cal);
-    cal.limit_min_deg = (uint16_t)atoi(argv[2]);
-    cal.limit_max_deg = (uint16_t)atoi(argv[3]);
+    cal.limit_min_deg = strtof(argv[2], NULL);
+    cal.limit_max_deg = strtof(argv[3], NULL);
     if (servo_set_cal((uint8_t)ch, &cal) != ESP_OK) {
         printf("设置失败\n");
         return 1;
     }
     float lo = 0.0f, hi = 0.0f;
     servo_get_limit((uint8_t)ch, &lo, &hi);
-    printf("ch%d 行程限位: %.0f ~ %.0f°\n", ch, lo, hi);
+    printf("ch%d 行程限位: %.2f ~ %.2f°\n", ch, (double)lo, (double)hi);
     return 0;
 }
 
@@ -739,10 +852,34 @@ static int cmd_gimb_enable(int argc, char **argv)
     }
     bool en = (atoi(argv[2]) != 0);
     if (gimbal_enable_stabilize((uint8_t)ch, en) != ESP_OK) {
-        printf("操作失败 (云台未初始化?)\n");
+        printf("操作失败 (云台未初始化, 或尚无有效姿态反馈: 先看 hull / gs)\n");
         return 1;
     }
     printf("ch%d 姿态闭环: %s\n", ch, en ? "开" : "关");
+    return 0;
+}
+
+/** gf <ch> <+1|-1> : 查看/设置闭环反馈方向 (惯导安装方向不同时翻转) */
+static int cmd_gimb_fb_sign(int argc, char **argv)
+{
+    if (argc != 2 && argc != 3) {
+        printf("用法: gf <ch> [sign]   例: gf 1 -1 (不带 sign=查询)\n");
+        return 1;
+    }
+    int ch = atoi(argv[1]);
+    if (ch < 0 || ch >= SERVO_CHANNEL_COUNT) {
+        printf("通道号非法 (0~%d)\n", SERVO_CHANNEL_COUNT - 1);
+        return 1;
+    }
+    if (argc == 3) {
+        if (gimbal_set_fb_sign((uint8_t)ch, strtof(argv[2], NULL)) != ESP_OK) {
+            printf("设置失败 (云台未初始化?)\n");
+            return 1;
+        }
+    }
+    float fb = 0.0f;
+    gimbal_get_fb_sign((uint8_t)ch, &fb);
+    printf("ch%d 反馈方向 fb_sign: %+.0f\n", ch, (double)fb);
     return 0;
 }
 
@@ -1030,80 +1167,222 @@ static int cmd_motor(int argc, char **argv)
 #define REV_LEFT_GPIO   39
 #define REV_RIGHT_GPIO  40
 
+/* ===== 电调渐变输出 / 换向状态机 (摇杆/控制台只更新目标值) =====
+ * 反推档位线 IO39/40 只有两档: 1340µs=完全正, 1790µs=完全负。
+ * 实际输出流程:
+ *   1. 同向: 油门按 加速/减速 斜率渐缓逼近目标;
+ *   2. 需要反向: 先把油门渐缓降到 0 (1100µs), 到达 0 后才切换档位 (1340↔1790),
+ *      零油门保持 ESC_DIR_SWITCH_HOLD_MS, 再按加速斜率升到目标油门;
+ *   3. 油门始终完全由推进线 IO41/IO42 决定; 方向档位线不承担油门。
+ * ⚠️ 手动直出命令 `pw` / `cal` / `cal2` 会暂停本任务输出, 输入 l/r 或裸数字后恢复自动渐变。 */
+#define ESC_RAMP_UP_PCT_PER_S      50.0f    /* 油门上升斜率 (%/s): 0→100% 约 2s */
+#define ESC_RAMP_DOWN_PCT_PER_S    80.0f    /* 油门下降斜率 (%/s): 100→0% 约 1.25s */
+#define ESC_RAMP_PERIOD_MS         20       /* 状态机周期 20ms (50Hz) */
+#define ESC_DIR_SWITCH_HOLD_MS     100      /* 档位切换后零油门保持时间 (ms) */
+#define REV_GEAR_POS_US            1340     /* 完全正 */
+#define REV_GEAR_NEG_US            1790     /* 完全负 */
+
+typedef struct {
+    volatile float desired_pct;   /* 目标 -100~100 (摇杆/命令写入) */
+    float   out_pct;              /* 实际油门 0~100 */
+    int8_t  out_dir;              /* 当前档位: +1=1340, -1=1790 */
+    int64_t dwell_until_ms;       /* 零油门保持截止时刻 (esp_timer ms) */
+    float   applied_pct;          /* 已写入 LEDC 的值 (避免重复写) */
+    int8_t  applied_dir;
+} esc_side_state_t;
+
+static esc_side_state_t s_esc_state[2] = {
+    [0] = { .desired_pct = 0.0f, .out_pct = 0.0f, .out_dir = 1, .dwell_until_ms = 0,
+            .applied_pct = -1.0f, .applied_dir = 0 },
+    [1] = { .desired_pct = 0.0f, .out_pct = 0.0f, .out_dir = 1, .dwell_until_ms = 0,
+            .applied_pct = -1.0f, .applied_dir = 0 },
+};
+static volatile bool s_esc_manual_override = false;  /* pw/cal 手动直出时暂停自动任务 */
+static volatile bool s_esc_need_resync = false;      /* 从手动恢复后先重置到安全停机 */
+
+static float esc_step_toward(float cur, float target, float max_delta)
+{
+    if (cur < target) {
+        cur += max_delta;
+        if (cur > target) cur = target;
+    } else if (cur > target) {
+        cur -= max_delta;
+        if (cur < target) cur = target;
+    }
+    return cur;
+}
+
+/** 写一路实际输出: 先写推进油门, 再把方向档位线设成 1340/1790 (只有两档) */
+static esp_err_t esc_side_write(uint8_t side, float pct, int8_t dir)
+{
+    motor_id_t fwd_id = (side == 0) ? ESC_LEFT_ID : ESC_RIGHT_ID;
+    motor_id_t rev_id = (side == 0) ? REV_LEFT_ID : REV_RIGHT_ID;
+    esp_err_t r = motor_set_esc_throttle(fwd_id, pct);
+#if REV_ESC_ENABLE
+    if (r == ESP_OK) {
+        r = motor_set_esc_pulse_us(rev_id, (dir > 0) ? REV_GEAR_POS_US : REV_GEAR_NEG_US);
+    }
+#else
+    (void)rev_id;
+    (void)dir;
+#endif
+    return r;
+}
+
+/** 进入手动直出模式 (pw/cal): 暂停渐变状态机对电调的覆盖 */
+static void esc_manual_enter(void)
+{
+    s_esc_manual_override = true;
+}
+
+/** 离开手动直出模式: 让状态机下一拍先回到安全停机再按新目标渐变 */
+static void esc_manual_exit_and_resync(void)
+{
+    if (s_esc_manual_override) {
+        s_esc_manual_override = false;
+        s_esc_need_resync = true;
+    }
+}
+
+/** 立即停机 (失联保护用): 不等渐变, 推进 1100µs + 方向档位回 1340µs, 并暂停自动任务 */
+static void esc_stop_all_immediate(void)
+{
+    s_esc_manual_override = true;
+    s_esc_need_resync = false;
+    for (int i = 0; i < 2; i++) {
+        esc_side_state_t *s = &s_esc_state[i];
+        s->desired_pct = 0.0f;
+        s->out_pct = 0.0f;
+        s->out_dir = 1;
+        s->dwell_until_ms = 0;
+        s->applied_pct = 0.0f;
+        s->applied_dir = 1;
+        esc_side_write((uint8_t)i, 0.0f, 1);
+    }
+}
+
+/** 电调渐变/换向任务 (50Hz, 仅在 MOTOR_ENABLE=1 时创建) */
+static void esc_ramp_task(void *pvParameters)
+{
+    (void)pvParameters;
+    const float dt        = (float)ESC_RAMP_PERIOD_MS / 1000.0f;
+    const float up_step   = ESC_RAMP_UP_PCT_PER_S * dt;
+    const float down_step = ESC_RAMP_DOWN_PCT_PER_S * dt;
+    TickType_t last_wake  = xTaskGetTickCount();
+
+    while (1) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(ESC_RAMP_PERIOD_MS));
+
+        if (s_esc_manual_override) continue;   /* pw/cal 手动直出期间不覆盖 */
+
+        if (s_esc_need_resync) {
+            s_esc_need_resync = false;
+            for (int i = 0; i < 2; i++) {
+                esc_side_state_t *s = &s_esc_state[i];
+                s->out_pct = 0.0f;
+                s->out_dir = 1;
+                s->dwell_until_ms = 0;
+                esc_side_write((uint8_t)i, 0.0f, 1);
+                s->applied_pct = 0.0f;
+                s->applied_dir = 1;
+            }
+        }
+
+        int64_t now_ms = esp_timer_get_time() / 1000;
+
+        for (int i = 0; i < 2; i++) {
+            esc_side_state_t *s = &s_esc_state[i];
+            float desired = s->desired_pct;
+            if (desired >  100.0f) desired =  100.0f;
+            if (desired < -100.0f) desired = -100.0f;
+            float mag        = fabsf(desired);
+            int8_t desired_dir = (desired >= 0.0f) ? 1 : -1;
+            bool stop_req    = (mag < 0.01f);
+
+            if (stop_req) {
+                /* 目标停: 渐缓减速到 0, 方向档位保持不变 */
+                s->out_pct = esc_step_toward(s->out_pct, 0.0f, down_step);
+                s->dwell_until_ms = 0;
+            } else if (s->out_pct > 0.0f && desired_dir != s->out_dir) {
+                /* 需要换向: 先把油门降到 0, 到 0 才切档并进入零油门保持 */
+                s->out_pct = esc_step_toward(s->out_pct, 0.0f, down_step);
+                if (s->out_pct <= 0.0f) {
+                    s->out_pct = 0.0f;
+                    s->out_dir = desired_dir;
+                    s->dwell_until_ms = now_ms + ESC_DIR_SWITCH_HOLD_MS;
+                }
+            } else if (desired_dir != s->out_dir) {
+                /* 当前油门已为 0: 先切换档位, 保持零油门一段时间再升油门 */
+                s->out_pct = 0.0f;
+                s->out_dir = desired_dir;
+                s->dwell_until_ms = now_ms + ESC_DIR_SWITCH_HOLD_MS;
+            } else if (s->out_pct <= 0.0f && s->dwell_until_ms > 0 && now_ms < s->dwell_until_ms) {
+                /* 换档完成后的零油门保持 */
+                s->out_pct = 0.0f;
+            } else {
+                /* 方向一致: 按上升/下降斜率渐缓逼近目标油门 */
+                s->dwell_until_ms = 0;
+                float step = (mag > s->out_pct) ? up_step : down_step;
+                s->out_pct = esc_step_toward(s->out_pct, mag, step);
+            }
+
+            if (s->out_pct != s->applied_pct || s->out_dir != s->applied_dir) {
+                if (esc_side_write((uint8_t)i, s->out_pct, s->out_dir) == ESP_OK) {
+                    s->applied_pct = s->out_pct;
+                    s->applied_dir = s->out_dir;
+                }
+            }
+        }
+    }
+}
+
 /**
- * 输出一路(左或右)的带符号油门 (SkyWalker V2 反推刹车接线):
- *   v > 0 → 正转: 油门线给速度 v%, 反推黄线回 0 (正向半区)
- *   v < 0 → 反转: 反推黄线打到 100% (反转半区), 油门线给速度 |v|%
- *   v = 0 → 两线都回 0
- *
- * ⚠️ 黄线是**方向通道**, 不是油门通道 (好盈 SkyWalker V2 说明书 §06 反推刹车):
- *    - 通道行程 0-50% (1100~1520µs) = 默认正向, 50%-100% (1520~1940µs) = 反转;
- *    - 反转速度由**油门线**决定 (触发反转时电调先刹停, 再反转加速到油门量);
- *    - 上电时黄线必须落在正向半区 (boot 时全通道 1100µs, 已满足)。
- *    旧实现把黄线当油门映射 (v<0 时发 |v|% ≈ 1380µs, 落在正向半区, 且油门线归零)
- *    ⇒ 电机永远不反转。现在黄线只发 0/100% 两个方向位, 速度全走油门线。
- * ⚠️ 切换方向时**先写方向线、再给油门**, 避免油门先于方向导致电机瞬间正向冲一下。
- * ⚠️ 前提: 电调参数"刹车类型"必须设为**反推刹车**(出厂默认"无刹车", 黄线无效)。
- * ⚠️ **REV_ESC_ENABLE=0 时整段反推被关掉** (见该宏): 负油门按"停"处理, 方向线不动。
+ * 摇杆/命令入口: 只更新目标值, 实际输出由 esc_ramp_task 渐缓执行。
+ *   v > 0 → 推进目标 v% (推进线 IO41/42; 档位线 IO39/40 最终为 1340µs 完全正)
+ *   v < 0 → 反推目标 |v|% (推进线仍给 |v|% 油门; 档位线最终为 1790µs 完全负)
+ *   v = 0 → 目标停 (渐缓降到 0)
+ * 换向时状态机自动: 先降油门到 0 → 切换 1340↔1790 → 零油门保持 → 再升油门到目标。
  * @param quiet  true = 不打印 (TCP 20Hz 路径; 打印会刷屏)
  */
 static int esc_apply_side(bool is_left, float v, bool quiet)
 {
     const char *side     = is_left ? "左" : "右";
-    motor_id_t  fwd_id   = is_left ? ESC_LEFT_ID   : ESC_RIGHT_ID;
-    motor_id_t  rev_id   = is_left ? REV_LEFT_ID   : REV_RIGHT_ID;
     int         fwd_gpio = is_left ? ESC_LEFT_GPIO  : ESC_RIGHT_GPIO;
     int         rev_gpio = is_left ? REV_LEFT_GPIO  : REV_RIGHT_GPIO;
 
     if (v >  100.0f) v =  100.0f;
     if (v < -100.0f) v = -100.0f;
 
-    /* 反推暂时关闭 (REV_ESC_ENABLE=0): 负油门在这里就改成 0 ⇒ 下面的 v<0 分支实际到不了,
-     * 方向线只会在 1100µs (正向半区) 待着。
-     * (打开反推时 rev_off 恒为 false, 下面那条提示不会出现, 行为与旧版完全一致) */
     bool rev_off = false;
 #if !REV_ESC_ENABLE
     if (v < 0.0f) { v = 0.0f; rev_off = true; }
 #endif
 
-    esp_err_t r;
-    if (v > 0.0f) {
-        r = motor_set_esc_throttle(rev_id, 0.0f);          /* 方向线回正向半区 */
-        if (r == ESP_OK) r = motor_set_esc_throttle(fwd_id, v);
-        if (r != ESP_OK) {
-            if (!quiet) printf("%s电调未就绪 (油门 IO%d / 方向 IO%d): %s\n",
-                               side, fwd_gpio, rev_gpio, esp_err_to_name(r));
-            return 1;
+    esc_manual_exit_and_resync();
+    s_esc_state[is_left ? 0 : 1].desired_pct = v;
+
+    if (!quiet) {
+#if REV_ESC_ENABLE
+        if (v > 0.0f) {
+            printf("%s: 目标推进 %+.0f%% (渐变输出; 推进 IO%d, 档位 IO%d→%dus 完全正)\n",
+                   side, (double)v, fwd_gpio, rev_gpio, REV_GEAR_POS_US);
+        } else if (v < 0.0f) {
+            printf("%s: 目标反推 %+.0f%% (渐变输出; 换向时先降到0再切档 IO%d→%dus 完全负, 油门由 IO%d 给)\n",
+                   side, (double)(-v), rev_gpio, REV_GEAR_NEG_US, fwd_gpio);
+        } else {
+            printf("%s: 目标停 (渐变减速到0; 推进 IO%d→1100us, 档位 IO%d→%dus 完全正)\n",
+                   side, fwd_gpio, rev_gpio, REV_GEAR_POS_US);
         }
-        if (!quiet) printf("%s: 推进 %+.0f%%   (油门 IO%d, 方向 IO%d 正向)\n",
-                           side, (double)v, fwd_gpio, rev_gpio);
-    } else if (v < 0.0f) {
-        r = motor_set_esc_throttle(rev_id, 100.0f);        /* 方向线打进反转半区 */
-        if (r == ESP_OK) r = motor_set_esc_throttle(fwd_id, -v);  /* 油门线给速度 */
-        if (r != ESP_OK) {
-            if (!quiet) printf("%s电调未就绪 (油门 IO%d / 方向 IO%d): %s\n",
-                               side, fwd_gpio, rev_gpio, esp_err_to_name(r));
-            return 1;
+#else
+        if (rev_off) {
+            printf("%s: 反推已关闭 (REV_ESC_ENABLE=0) ⇒ 按停处理 (PWM IO%d 渐变回零)\n",
+                   side, fwd_gpio);
+        } else if (v > 0.0f) {
+            printf("%s: 目标推进 %+.0f%% (渐变输出, PWM IO%d)\n", side, (double)v, fwd_gpio);
+        } else {
+            printf("%s: 目标停 (渐变减速到0, PWM IO%d)\n", side, fwd_gpio);
         }
-        if (!quiet) printf("%s: 反推 %+.0f%%   (油门 IO%d 给速度, 方向 IO%d 反转)\n",
-                           side, (double)(-v), fwd_gpio, rev_gpio);
-    } else {
-        r = motor_set_esc_throttle(fwd_id, 0.0f);
-        if (r == ESP_OK) r = motor_set_esc_throttle(rev_id, 0.0f);
-        if (r != ESP_OK) {
-            if (!quiet) printf("%s电调未就绪 (油门 IO%d / 方向 IO%d): %s\n",
-                               side, fwd_gpio, rev_gpio, esp_err_to_name(r));
-            return 1;
-        }
-        if (!quiet) {
-            if (rev_off) {
-                printf("%s: 反推已关闭 (REV_ESC_ENABLE=0) ⇒ 按停处理 (油门 IO%d 已回零)\n",
-                       side, fwd_gpio);
-            } else {
-                printf("%s: 停          (油门 IO%d / 方向 IO%d 都已回零)\n",
-                       side, fwd_gpio, rev_gpio);
-            }
-        }
+#endif
     }
     return 0;
 }
@@ -1192,6 +1471,7 @@ static int cmd_pw(int argc, char **argv)
         return 1;
     }
 
+    esc_manual_enter();     /* 手动直出: 暂停渐变任务覆盖 */
     esp_err_t r = motor_set_esc_pulse_us(id, (uint32_t)us);
     if (r != ESP_OK) {
         printf("%s (IO%d) 设置失败: %s\n", side, gpio, esp_err_to_name(r));
@@ -1203,6 +1483,7 @@ static int cmd_pw(int argc, char **argv)
 
     /* 按实测阈值给出解读 (迟滞特性: 1136~1140 只在"已在转"时维持, 冷态启动不了) */
     printf("%s (IO%d) 脉宽 = %d us", side, gpio, us);
+    printf("   [手动直出模式: 渐变任务已暂停, 输入 l/r 或裸数字恢复自动渐变]\n");
     if (us <= 1100) {
         printf("   (<= 停机点 1100us: 停, 且是上电解锁位)\n");
     } else if (us <= 1135) {
@@ -1217,6 +1498,7 @@ static int cmd_pw(int argc, char **argv)
     }
     return 0;
 }
+
 
 /* ==================== 电调油门行程标定 (好盈 SkyWalker V2 官方流程) ====================
  *
@@ -1252,6 +1534,7 @@ static int cmd_esc_cal(int argc, char **argv)
         return 1;
     }
 
+    esc_manual_enter();     /* 手动直出: 暂停渐变任务覆盖 */
     esp_err_t r = motor_set_esc_throttle(id, 100.0f);
     if (r != ESP_OK) {
         printf("%s (IO%d) 输出失败: %s  (通道未配置时不可用)\n",
@@ -1289,6 +1572,7 @@ static int cmd_esc_cal2(int argc, char **argv)
     int         gpio = s_cal_gpio;
     s_cal_id = MOTOR_MAX;      /* 无论成败都结束本轮, 避免误用 */
 
+    esc_manual_enter();        /* 手动直出: 暂停渐变任务覆盖 */
     esp_err_t r = motor_set_esc_throttle(id, 0.0f);
     if (r != ESP_OK) {
         printf("%s (IO%d) 输出失败: %s\n", side, gpio, esp_err_to_name(r));
@@ -1353,7 +1637,7 @@ static int cmd_pulse(int argc, char **argv)
 /** g <ch> [deg] : **按角度**控制云台 (v6.1 新增)
  *  与 `p`(脉宽) 的分工:
  *    · `g` 走 servo_set_angle() —— 按**标称角**下发, **受"标定 + 软件行程限位"约束**
- *      (ch1 出厂限位 30~150°, 越界会被钳住);
+ *      (ch1 出厂限位约 38.58~141.43° = 700~1900µs, 越界会被钳住);
  *    · `p` 走 servo_set_pulse_us() —— 直接定脉宽, **绕过限位**, 测机械行程/端点时用它。
  *  不带 deg 参数 = 只查询当前角度/脉宽/可用窗口, 不动作。 */
 static int cmd_goto(int argc, char **argv)
@@ -1380,7 +1664,7 @@ static int cmd_goto(int argc, char **argv)
         uint16_t us  = 0;
         servo_get_angle((uint8_t)ch, &cur);
         servo_get_pulse_us((uint8_t)ch, &us);
-        printf("ch%d 当前 %.1f° (可用 %.0f~%.0f°, %u us)\n", ch, cur, lo, hi, us);
+        printf("ch%d 当前 %.1f° (可用 %.2f~%.2f°, %u us)\n", ch, cur, (double)lo, (double)hi, us);
         return 0;
     }
 
@@ -1396,8 +1680,8 @@ static int cmd_goto(int argc, char **argv)
     servo_get_angle((uint8_t)ch, &act);
     servo_get_pulse_us((uint8_t)ch, &us);
     if (fabsf(act - deg) > 0.05f) {
-        printf("ch%d -> 请求 %.1f°, 实际 %.1f° (被软件限位 %.0f~%.0f° 钳住, %u us)\n",
-               ch, deg, act, lo, hi, us);
+        printf("ch%d -> 请求 %.1f°, 实际 %.1f° (被软件限位 %.2f~%.2f° 钳住, %u us)\n",
+               ch, deg, act, (double)lo, (double)hi, us);
     } else {
         printf("ch%d -> %.1f° (%u us)\n", ch, act, us);
     }
@@ -1711,7 +1995,7 @@ static void console_repl_task(void *pvParameters)
 /** 云台手动指令 (上位机 cmd=0x12 SERVO) → 舵机。
  *
  * 掩码置位的通道按**标称角**下发 (`servo_set_angle()`), 受"标定 + 软件行程限位"约束
- * (ch1 出厂 30~150°, 越界自动钳住) —— 与控制台 `g` 命令走同一条路, 只是值来自网络。
+ * (ch1 出厂约 38.58~141.43° = 700~1900µs, 越界自动钳住) —— 与控制台 `g` 命令走同一条路, 只是值来自网络。
  * ⚠️ **只在角度变化时才写 I2C**: 拖动条会连发同一个值, 重复写没有意义还占总线。
  * ⚠️ 失败只打印一次 (避免 20Hz 刷屏), 成功一次后重新武装。
  * ⚠️ 与云台闭环互斥: `ge <ch> 1` 开着时闭环每周期也会写同一通道, 二者会互相抢 ——
@@ -1786,8 +2070,7 @@ static void tcp_check_link_timeout(void)
     int64_t age_ms = (esp_timer_get_time() - s_last_ctrl_us) / 1000;
     if (age_ms <= TCP_LINK_TIMEOUT_MS) return;
 
-    esc_apply_side(true,  0.0f, /*quiet=*/true);
-    esc_apply_side(false, 0.0f, /*quiet=*/true);
+    esc_stop_all_immediate();   /* 失联安全保护: 立即停机, 不等渐变 */
     motor_apply_speed(0.0f, /*quiet=*/true);
     s_last_ctrl_us = 0;   /* 只触发一次, 收到新帧才重新计时 */
     ESP_LOGW("TCP", "上位机失联 >%d ms ⇒ 已全部停机 (推进/反推/滚筒归零)", TCP_LINK_TIMEOUT_MS);
@@ -2166,6 +2449,8 @@ static void console_init(void)
         { .command = "gt", .help = "闭环目标物理角: gt <ch> <phys_deg>",       .func = cmd_gimb_target },
         { .command = "gp", .help = "闭环 PID: gp <ch> <kp> <ki> <kd>",         .func = cmd_gimb_pid },
         { .command = "gs", .help = "查看云台闭环状态",                        .func = cmd_gimb_status },
+        { .command = "gf", .help = "闭环反馈方向: gf <ch> [+1|-1] (不带 sign=查询)", .func = cmd_gimb_fb_sign },
+        { .command = "mon",.help = "PID 实时遥测流开关: mon <0|1> (20Hz $PID CSV, 供 tools/pid_monitor.py)", .func = cmd_monitor },
         { .command = "st", .help = "查看 ch0/ch1 标定与当前脉宽",             .func = cmd_status },
         { .command = "ck", .help = "把当前脉宽捕获为该通道中位: ck <ch>",      .func = cmd_capture },
         { .command = "sv", .help = "保存标定到 NVS",                          .func = cmd_save   },
@@ -2423,7 +2708,7 @@ static void servo_ch1_mpu_task(void *pvParameters)
         bool     first    = true;
         uint32_t step     = 0;
 
-        /* 只在限位窗口内走 (30~150°), 两端各留 30° 余量避开机械硬限位 */
+        /* 只在限位窗口内走 (700~1900µs 对应约 38.58~141.43°) */
         for (float cmd = C1M_MIN_DEG; cmd <= C1M_MAX_DEG + 0.1f; cmd += C1M_STEP_DEG) {
             /* 1. 运动前静置并记录基准 */
             vTaskDelay(pdMS_TO_TICKS(C1M_SETTLE_MS));
@@ -2750,7 +3035,9 @@ static void start_components(void)
     const char *net_txt = "以太网已关停";
 #endif
 #if MOTOR_ENABLE
-#if REV_ESC_ENABLE
+#if !MOTOR_L298N_ENABLE
+    const char *motor_txt = " + 4路电调(推进IO41/42 + 反推刹车IO39/40)";
+#elif REV_ESC_ENABLE
     const char *motor_txt = " + 4路电调(推进IO41/42, 反推IO39/40) + L298N滚筒(IO38/48/47)";
 #else
     const char *motor_txt = " + 水面电调(推进IO41/42, 反推已关闭) + L298N滚筒(IO38/48/47)";
@@ -2758,7 +3045,12 @@ static void start_components(void)
 #else
     const char *motor_txt = "";
 #endif
-    ESP_LOGI(TAG, "=== [当前模式] %s%s + 串口控制台%s ===", net_txt, motor_txt, off_note);
+#if SERVO_ENABLE
+    const char *servo_txt = " + PCA9685舵机";
+#else
+    const char *servo_txt = "";
+#endif
+    ESP_LOGI(TAG, "=== [当前模式] %s%s%s + 串口控制台%s ===", net_txt, motor_txt, servo_txt, off_note);
     ESP_LOGI(TAG, "start_components 开始执行");
 
     /* 0. 板载 WS2812 RGB LED (数据脚 GPIO26) —— 尽早钉在低电平
@@ -2828,7 +3120,7 @@ static void start_components(void)
     if (servo_ret == ESP_OK) {
         /* 开机回中 (servo_init 已按各通道标定把全部通道置到中点):
          *   ch0 360° 位置舵机 -> 1630µs
-         *   ch1 180° 位置舵机 -> 1650µs (= 90°)
+         *   ch1 180° 位置舵机 -> 1300µs (= 90°, 标定 trim_us=-350)
          * CH1_HOME_DEG 可改 ch1 开机角; 串口控制台直接输数字可改 ch0 脉宽.
          */
         servo_set_angle(1, CH1_HOME_DEG);
@@ -2900,18 +3192,25 @@ static void start_components(void)
     ESP_LOGW(TAG, "惯导模块已关停 (NAV_ENABLE=0): 不装 UART2, GPS 与船体姿态都不可用");
 #endif
 
-    /* 5. Motor —— 4 路电调通道全部初始化: 2 路推进油门线 (ESC1=IO41 左 / ESC2=IO42 右)
-     *    + 2 路反推方向线 (REV1=IO39 左 / REV2=IO40 右), 帧率 50Hz。
-     *    好盈 SkyWalker V2 "反推刹车"接线: 方向线只给 0/100% 两个方向位, 速度走油门线;
-     *    脉宽 1100µs=停 / 1141~1940µs=油门 (见 motor.c)。
-     *    ⚠️ **反推当前暂时关闭** (`REV_ESC_ENABLE=0`): 负油门按停处理, 方向线只保持 1100µs
-     *       正向半区 (初始化它是为了让它有确定电平, 不是让它动作) —— 见 esc_apply_side() 与 §0。
-     *    L298N 通道仍照常初始化并保持停机 (ENA=IO38 / IN1=IO48 / IN2=IO47) —— 引脚被主动
-     *    驱动为"停", 比放开变悬空更安全, 但本轮不参与测试。 */
+    /* 5. Motor —— 当前 `REV_ESC_ENABLE=1`, `MOTOR_L298N_ENABLE=0`:
+     *    推进 ESC1=IO41(左) / ESC2=IO42(右) 映射 1100µs(停) / 1141~1940µs(油门);
+     *    反推刹车 REV1=IO39(左) / REV2=IO40(右) 映射 1340µs(无刹车) / 1340~1790µs(刹车力度);
+     *    L298N IO38/47/48 不初始化 (配置项置 -1)。帧率 50Hz, 见 motor.c。 */
 #if MOTOR_ENABLE
     motor_config_t mcfg = motor_get_default_config();
+#if !MOTOR_L298N_ENABLE
+    /* 不初始化 L298N 滚筒 (IO38/47/48): 配置项置 -1 */
+    mcfg.dc_ena_gpio = -1;
+    mcfg.dc_in1_gpio = -1;
+    mcfg.dc_in2_gpio = -1;
+#endif
     esp_err_t motor_ret = motor_init(&mcfg);
     if (motor_ret == ESP_OK) {
+#if !MOTOR_L298N_ENABLE
+        ESP_LOGI(TAG, "电机就绪 (4 路: 推进 IO41/IO42 1100~1940us; 方向档位 IO39/IO40 两档 1340=完全正 / 1790=完全负); L298N IO38/47/48 未初始化");
+        ESP_LOGI(TAG, "渐变输出: 加速 %.0f%%/s, 减速 %.0f%%/s, 换向先降到0再切档并保持 %dms; 控制台 l/r <-100~100> 或裸数字",
+                 (double)ESC_RAMP_UP_PCT_PER_S, (double)ESC_RAMP_DOWN_PCT_PER_S, ESC_DIR_SWITCH_HOLD_MS);
+#else
         ESP_LOGI(TAG, "电调就绪 (4 路, 已置最低油门 1100us 停): 推进 IO41/IO42, 反推 IO39/IO40");
 #if REV_ESC_ENABLE
         ESP_LOGI(TAG, "反推已启用: 负油门 = 方向线反转半区 + 油门线给速度");
@@ -2924,6 +3223,7 @@ static void start_components(void)
         ESP_LOGI(TAG, "控制台: l/r <0~100> 或裸数字 (正=推进; 负值按停处理); 例: l 30 / r 30 / 0");
 #endif
         ESP_LOGI(TAG, "L298N 已初始化并停机 (ENA=IO38, IN1=IO48, IN2=IO47), 本轮不测试");
+#endif
     } else {
         ESP_LOGE(TAG, "电机初始化失败: %s", esp_err_to_name(motor_ret));
     }
@@ -2985,6 +3285,9 @@ static void start_components(void)
 #if NAV_ENABLE
     xTaskCreate(nav_gps_log_task, "nav_gps", 4096, NULL, 4, NULL);
     xTaskCreate(nav_att_log_task, "nav_att", 4096, NULL, 4, NULL);
+#if NAV_GIMBAL_FB_ENABLE && !MPU6050_ENABLE
+    xTaskCreate(nav_gimbal_fb_task, "nav_fb", 3072, NULL, 4, NULL);
+#endif
 #endif
 
     /* [临时测试] 启动 ch0 舵机档位扫描任务 */
@@ -3007,14 +3310,18 @@ static void start_components(void)
     xTaskCreate(gimbal_stab_test_task, "stab_test", 4096, NULL, 4, NULL);
 #endif
 
+    /* 电调渐变/换向任务 (摇杆目标 -> 渐缓输出 + 34/1790 两档切换) */
+#if MOTOR_ENABLE
+    xTaskCreate(esc_ramp_task, "esc_ramp", 3072, NULL, 4, NULL);
+#endif
+
+    /* 实时 PID 遥测任务 (默认静默, 控制台 mon 1 开启) */
+    xTaskCreate(telemetry_task, "telem", 4096, NULL, 3, NULL);
+
     /* [临时测试] 启动串口标定控制台 (最后启动, 之前日志不干扰提示符) */
     console_init();
 
-#if W5500_ENABLE
-    ESP_LOGI(TAG, "=== [当前模式] 启动完成: W5500 + TCP Server 8080(上位机)/8081(水下远端, 失联保护 500ms) + 水面电调(推进 IO41/42 + 反推方向线 IO39/40) + L298N滚筒 + 串口控制台 ===");
-#else
-    ESP_LOGI(TAG, "=== [当前模式] 启动完成: 以太网已关停 + 水面电调(推进 IO41/42 + 反推方向线 IO39/40) + L298N滚筒 + 串口控制台 ===");
-#endif
+    ESP_LOGI(TAG, "=== [当前模式] 启动完成: %s%s%s + 串口控制台%s ===", net_txt, motor_txt, servo_txt, off_note);
 }
 
 void app_main(void)

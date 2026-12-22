@@ -268,12 +268,19 @@ esp_err_t motor_init(const motor_config_t *cfg)
  * 映射: 0%        -> ESC_PULSE_STOP_US  (1100µs, 硬停 / 上电解锁位)
  *       1%~100%   -> ESC_PULSE_START_US (1141µs, 实测启动门槛) ~ ESC_PULSE_MAX_US (1940µs) 线性
  *
- * 注: 该电调**不支持负油门反转** (反推走独立的"反推刹车"黄线通道, 或物理反装桨),
- *     因此负油门一律按 0 (停) 处理。
+ * 注: 该电调**不支持负油门反转**; 反推走独立的 39/40 档位通道 (仅两档):
+ *     1340µs=完全正, 1790µs=完全负 (见 ESC_BRAKE_POS/NEG_FULL_US)。
  * 注: 若将来换成双向电调 (1500µs=中位, 1000/2000 两端反向), 需把这三个常量改回去。 */
-#define ESC_PULSE_STOP_US     1100      /* 油门 0%: 停机点 / 上电解锁位 (必低于停止点 1135) */
-#define ESC_PULSE_START_US    1141      /* 油门 1% 起: 实测启动门槛 (1140 起不来, 故取 1141) */
-#define ESC_PULSE_MAX_US      1940      /* 油门 100%: 实测上限 */
+#define ESC_PULSE_STOP_US     1100      /* 推进油门 0%: 停机点 / 上电解锁位 (必低于停止点 1135) */
+#define ESC_PULSE_START_US    1141      /* 推进油门 1% 起: 实测启动门槛 (1140 起不来, 故取 1141) */
+#define ESC_PULSE_MAX_US      1940      /* 推进油门 100%: 实测上限 */
+
+/* 反推/刹车通道 (REV1=IO39 / REV2=IO40) 只有两个档位:
+ *   1340µs = 完全正 (前进方向)
+ *   1790µs = 完全负 (反推方向)
+ * 仅表示方向档位/刹车线状态, 不算油门; 油门完全由推进线 (IO41/IO42) 决定。 */
+#define ESC_BRAKE_POS_FULL_US 1340     /* 完全正 */
+#define ESC_BRAKE_NEG_FULL_US 1790     /* 完全负 */
 /* 调试接口允许的输出范围 (比上面宽, 便于人工探端点; 500µs 以下/2500µs 以上对电调无意义) */
 #define ESC_PULSE_SAFE_MIN    500
 #define ESC_PULSE_SAFE_MAX    2500
@@ -313,9 +320,13 @@ esp_err_t motor_set_esc_throttle(motor_id_t id, float throttle)
     if (throttle <   0.0f) throttle =   0.0f;
     if (throttle > 100.0f) throttle = 100.0f;
 
-    /* 0% 走"硬停"点 (1100µs), 不给启动下限 —— 否则停机不可靠 (见上面迟滞说明) */
     uint32_t pulse_us;
-    if (throttle <= 0.0f) {
+    bool is_rev = (id == MOTOR_THRUST_REV_1 || id == MOTOR_THRUST_REV_2);
+    if (is_rev) {
+        /* 反推档位只有两档: 0% -> 1340µs(完全正), >0 -> 1790µs(完全负) */
+        pulse_us = (throttle <= 0.0f) ? ESC_BRAKE_POS_FULL_US : ESC_BRAKE_NEG_FULL_US;
+    } else if (throttle <= 0.0f) {
+        /* 推进通道 0% 走"硬停"点 (1100µs), 不给启动下限 —— 否则停机不可靠 (见上面迟滞说明) */
         pulse_us = ESC_PULSE_STOP_US;
     } else {
         pulse_us = ESC_PULSE_START_US
